@@ -26,6 +26,7 @@ MANIFEST
 # Unit test / coverage reports
 reports/*.html
 reports/coverage/
+reports/tuning_summary.json
 htmlcov/
 .tox/
 .nox/

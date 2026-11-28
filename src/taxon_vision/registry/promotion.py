@@ -81,17 +81,79 @@ def _get_incumbent_score(client: Any, model_name: str) -> float | None:
     return max(scores) if scores else None
 
 
+def _evaluate_gate_4(criteria: PromotionCriteria, passed: list[str]) -> PromotionVerdict:
+    """Evaluate Gate 4 live telemetry reachability, sample volume, and MMD squared exchangeability.
+
+    Summary:
+        Determines whether a candidate verified across Gates 1-3 is safe for automatic `@Production` rollout or must stage at `@Challenger` due to unreachable telemetry, insufficient traffic, or detected distribution shift.
+
+    Why:
+        Isolating Gate 4 branching keeps `evaluate_promotion_gates` cognitively shallow whilst preserving an explicit semantic distinction between database connectivity failures (`telemetry_unreachable`) and cold traffic (`insufficient_traffic`).
+
+    How:
+        Checks `criteria.telemetry_reachable` first, then minimum sample count (`min_telemetry_samples`), and finally the RBF MMD squared permutation p-value against `drift_alpha`.
+
+    Args:
+        criteria: Strongly typed `PromotionCriteria` holding telemetry and drift measurements.
+        passed: Mutable list of gate identifiers passed through Gates 1-3.
+
+    Returns:
+        `PromotionVerdict` assigning `@Production` or `@Challenger` with a typed gate tag.
+    """
+    if not criteria.telemetry_reachable:
+        return PromotionVerdict(
+            alias=PromotionAlias.CHALLENGER,
+            gate="telemetry_unreachable",
+            passed_gates=tuple(passed),
+            failed_gate="gate_4_telemetry_unreachable",
+            metadata_tags={
+                "gate": "telemetry_unreachable",
+                "status": "challenger_telemetry_unreachable",
+            },
+        )
+
+    if criteria.live_sample_count < criteria.min_telemetry_samples:
+        return PromotionVerdict(
+            alias=PromotionAlias.CHALLENGER,
+            gate="insufficient_traffic",
+            passed_gates=tuple(passed),
+            failed_gate="gate_4_traffic_volume",
+            metadata_tags={"gate": "insufficient_traffic", "status": "challenger_insufficient_live_samples"},
+        )
+
+    if criteria.exchangeability_p_value is not None and criteria.exchangeability_p_value < criteria.drift_alpha:
+        return PromotionVerdict(
+            alias=PromotionAlias.CHALLENGER,
+            gate="calibration_not_exchangeable",
+            passed_gates=tuple(passed),
+            failed_gate="gate_4_exchangeability_drift",
+            metadata_tags={"gate": "calibration_not_exchangeable", "status": "challenger_drift_detected"},
+        )
+
+    passed.append("gate_4_exchangeability")
+    return PromotionVerdict(
+        alias=PromotionAlias.PRODUCTION,
+        gate="promoted_all_4_gates",
+        passed_gates=tuple(passed),
+        failed_gate=None,
+        metadata_tags={"gate": "promoted_all_4_gates", "status": "promoted_production"},
+    )
+
+
 def evaluate_promotion_gates(
     criteria: PromotionCriteria,
     incumbent_pr_auc: float | None = None,
 ) -> PromotionVerdict:
     """Evaluate candidate model performance sequentially across the Four-Gate Model Promotion Architecture.
 
+    Summary:
+        Enforces all four quantitative promotion gates sequentially and emits an auditable `@Production`, `@Challenger`, or `@Archived` verdict.
+
     Why:
         Enforces physical, mathematical, and operational invariants prior to Model Registry promotion so only accurate, INT8-faithful, conformally calibrated, low-latency, and distribution-exchangeable models receive `@Production`.
 
     How:
-        Sequentially checks Gate 1 (incumbent Macro PR-AUC and INT8 drop), Gate 2 (holdout empirical coverage margin), Gate 3 (ONNX p95 latency SLO), and Gate 4 (live telemetry volume and RBF MMD squared exchangeability).
+        Sequentially checks Gate 1 (incumbent Macro PR-AUC and INT8 drop), Gate 2 (holdout empirical coverage margin), Gate 3 (ONNX p95 latency SLO), bootstraps `@Production` if no incumbent exists, and otherwise delegates Gate 4 checks to `_evaluate_gate_4`.
 
     Args:
         criteria: Strongly typed `PromotionCriteria` holding candidate evaluation measurements.
@@ -154,32 +216,7 @@ def evaluate_promotion_gates(
             metadata_tags={"gate": "initial_production", "status": "bootstrapped_production"},
         )
 
-    if criteria.live_sample_count < criteria.min_telemetry_samples:
-        return PromotionVerdict(
-            alias=PromotionAlias.CHALLENGER,
-            gate="insufficient_traffic",
-            passed_gates=tuple(passed),
-            failed_gate="gate_4_traffic_volume",
-            metadata_tags={"gate": "insufficient_traffic", "status": "challenger_insufficient_live_samples"},
-        )
-
-    if criteria.exchangeability_p_value is not None and criteria.exchangeability_p_value < criteria.drift_alpha:
-        return PromotionVerdict(
-            alias=PromotionAlias.CHALLENGER,
-            gate="calibration_not_exchangeable",
-            passed_gates=tuple(passed),
-            failed_gate="gate_4_exchangeability_drift",
-            metadata_tags={"gate": "calibration_not_exchangeable", "status": "challenger_drift_detected"},
-        )
-
-    passed.append("gate_4_exchangeability")
-    return PromotionVerdict(
-        alias=PromotionAlias.PRODUCTION,
-        gate="promoted_all_4_gates",
-        passed_gates=tuple(passed),
-        failed_gate=None,
-        metadata_tags={"gate": "promoted_all_4_gates", "status": "promoted_production"},
-    )
+    return _evaluate_gate_4(criteria, passed)
 
 
 def _apply_promotion_aliases(target: ModelPromotionTarget, alias: PromotionAlias) -> None:
@@ -240,6 +277,7 @@ def promote_candidate_model(
             "p95_latency_ms": f"{criteria.p95_latency_ms:.2f}",
             "gate": verdict.gate,
             "promotion_verdict": verdict.alias.value,
+            "telemetry_reachable": str(criteria.telemetry_reachable).lower(),
         }
         if target.extractor:
             tags["extractor"] = target.extractor
@@ -263,6 +301,7 @@ def promote_candidate_model(
                 "registry.status": f"promoted_{verdict.alias.value.lower()}",
                 "promotion.gate": verdict.gate,
                 "promotion.verdict": verdict.alias.value,
+                "promotion.telemetry_reachable": str(criteria.telemetry_reachable).lower(),
             }
         ),
     )

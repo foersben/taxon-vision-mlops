@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
+import json
 import logging
 import sqlite3
 import time
@@ -37,6 +38,49 @@ from taxon_vision.registry.run_context import (
 warnings.filterwarnings("ignore", category=ExperimentalWarning)
 
 logger = logging.getLogger(__name__)
+
+SEARCH_SPACE_VERSION: str = "v2"
+"""Semantic version tag invalidated whenever the Optuna hyperparameter search space or loss objective changes."""
+
+
+def compute_optuna_study_fingerprint(data: EmbeddingSplit, num_classes: int, cfg: TuningConfig) -> str:
+    """Compute a deterministic multi-factor Optuna study fingerprint isolating incompatible search histories.
+
+    Summary:
+        Hashes the training embedding tensor contents, backbone extractor identifier, linear head topology, loss penalty configuration, and hyperparameter search-space bounds into a 10-character SHA-256 prefix.
+
+    Why:
+        Persisting one unversioned SQLite/PostgreSQL Optuna study per extractor causes Tree-structured Parzen Estimator (TPE) sampling across builds to mix validation scores from superseded feature datasets, altered class counts, or modified regularisation bounds.
+
+    How:
+        Feeds contiguous raw bytes of `train_embeddings` and `train_labels` alongside architectural, loss, and search-space descriptors into `hashlib.sha256()` and truncates the hexadecimal digest to 10 characters in O(N * D) over training samples.
+
+    Args:
+        data: Pre-computed `EmbeddingSplit` containing training features and labels.
+        num_classes: Output class count configured for the classification head.
+        cfg: `TuningConfig` defining extractor identity, loss penalty, and search bounds.
+
+    Returns:
+        Deterministic 10-character hexadecimal fingerprint string.
+    """
+    digest = hashlib.sha256()
+    train_emb = data.train_embeddings.detach().cpu().contiguous().numpy()
+    train_lbl = data.train_labels.detach().cpu().contiguous().numpy()
+    digest.update(str(tuple(train_emb.shape)).encode("utf-8"))
+    digest.update(train_emb.tobytes())
+    digest.update(train_lbl.tobytes())
+    descriptor = (
+        f"|extractor={cfg.extractor_name}"
+        f"|head=dropout+linear:{data.feature_dim}->{num_classes}"
+        f"|loss=ClassBalancedLoss:val_loss_penalty={cfg.val_loss_penalty:.6g}"
+        f"|space={SEARCH_SPACE_VERSION}"
+        f":lr=({cfg.lr_min:.6g},{cfg.lr_max:.6g})"
+        f":wd=({cfg.weight_decay_min:.6g},{cfg.weight_decay_max:.6g})"
+        f":do=({cfg.dropout_min:.6g},{cfg.dropout_max:.6g})"
+        f":epochs={cfg.epochs_per_trial}"
+    )
+    digest.update(descriptor.encode("utf-8"))
+    return digest.hexdigest()[:10]
 
 
 class TrialComponents(NamedTuple):
@@ -186,13 +230,25 @@ class HyperparameterObjective:
         return TrialComponents(head=head, criterion=criterion, optimizer=optimizer)
 
     def _start_mlflow_trial(self, trial: optuna.Trial, params: dict[str, Any]) -> Any:
-        """Initialize an MLflow nested run and log trial parameters.
+        """Initialize an optional nested MLflow run when `config.log_individual_trials` is enabled.
+
+        Summary:
+            Starts a nested MLflow run for an individual Optuna trial only when `mlflow_available` and `config.log_individual_trials` are both true.
+
+        Why:
+            Emitting synchronous per-trial HTTP RPCs across 30 trials against remote DagsHub tracking adds several minutes of network latency whilst cluttering experiments with intermediate runs. Defaulting `log_individual_trials=False` keeps trial persistence local to Optuna and uploads one consolidated `tuning_summary.json` artefact instead.
+
+        How:
+            Guards on `mlflow_available` and `config.log_individual_trials`, opens a nested run named `trial_NNN`, and logs trial parameters and pipeline tags.
 
         Args:
             trial: Optuna trial instance.
-            params: Hyperparameter configuration.
+            params: Sampled hyperparameter mapping for the trial.
+
+        Returns:
+            Active MLflow run handle when created, otherwise `None`.
         """
-        if not self.mlflow_available:
+        if not self.mlflow_available or not self.config.log_individual_trials:
             return None
         try:
             run = mlflow.start_run(run_name=f"trial_{trial.number:03d}", nested=True)
@@ -315,8 +371,10 @@ class HyperparameterObjective:
 
         finally:
             if active_run is not None:
-                with contextlib.suppress(Exception):
+                try:
                     mlflow.end_run(status="FINISHED")
+                except Exception as end_err:
+                    logger.debug("Failed to close trial MLflow run cleanly: %s", end_err)
 
 
 def _setup_mlflow(cfg: TuningConfig) -> bool:
@@ -361,42 +419,122 @@ def _apply_git_lineage_tags() -> None:
     inject_lineage_tags()
 
 
+def _export_tuning_summary_json(
+    study: optuna.Study,
+    reports_dir: Path,
+    study_fingerprint: str | None = None,
+) -> Path | None:
+    """Export a compact JSON summary of completed and pruned Optuna trials for MLflow artifact upload.
+
+    Summary:
+        Writes study metadata, trial state counts, best parameters, and the top 5 completed trials into `reports/tuning_summary.json`.
+
+    Why:
+        Replaces dozens of synchronous per-trial remote DagsHub MLflow RPC calls with one consolidated artefact, preserving audit visibility without multiplying network latency.
+
+    How:
+        Filters `study.trials` by `TrialState`, extracts top 5 completed trials sorted by descending objective value, serialises deterministic indented JSON to disk, and logs warnings cleanly on failure.
+
+    Args:
+        study: Completed Optuna study object.
+        reports_dir: Target directory for persisting `tuning_summary.json`.
+        study_fingerprint: Optional multi-factor study fingerprint attached for lineage.
+
+    Returns:
+        Path to `tuning_summary.json` on success, or `None` if export fails.
+    """
+    try:
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None]
+        pruned_count = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED)
+        top_trials = [
+            {
+                "number": t.number,
+                "value": round(float(t.value or 0.0), 6),
+                "params": _normalize_trial_params(t.params),
+            }
+            for t in sorted(completed, key=lambda item: float(item.value or 0.0), reverse=True)[:5]
+        ]
+        has_best = bool(study.best_trials)
+        payload = {
+            "study_name": study.study_name,
+            "study_fingerprint": study_fingerprint,
+            "best_trial_number": study.best_trial.number if has_best else None,
+            "best_value": round(float(study.best_value), 6) if has_best else None,
+            "best_params": _normalize_trial_params(study.best_params) if has_best else {},
+            "n_trials_total": len(study.trials),
+            "n_trials_complete": len(completed),
+            "n_trials_pruned": pruned_count,
+            "top_trials": top_trials,
+        }
+        summary_path = reports_dir / "tuning_summary.json"
+        summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        logger.info("Exported consolidated Optuna tuning summary to %s", summary_path)
+        return summary_path
+    except Exception as err:
+        logger.warning("Could not export tuning summary JSON: %s", err)
+        return None
+
+
+def _attach_summary_artifact(summary_path: Path | None) -> None:
+    """Upload the consolidated tuning summary JSON file to the active MLflow run when present."""
+    if summary_path is not None and summary_path.is_file():
+        mlflow.log_artifact(str(summary_path))
+
+
+def _record_best_run_body(best_value: float, study: optuna.Study | None, summary_path: Path | None) -> None:
+    """Record best Optuna metric, algorithm tag, summary artefact, and diagnostic plots into the active MLflow run."""
+    mlflow.log_metric("best_val_pr_auc", best_value)
+    mlflow.set_tag("optuna.optimization_algorithm", "TPE+ASHA")
+    if study is not None:
+        has_best = bool(study.best_trials)
+        mlflow.set_tag("optuna.best_trial_number", str(study.best_trial.number) if has_best else "0")
+    else:
+        mlflow.set_tag("optuna.best_trial_number", "0")
+    _attach_summary_artifact(summary_path)
+    log_optuna_diagnostic_plots(study)
+
+
 def _log_best_run(
     best_params: dict[str, Any],
     best_value: float,
     active: bool,
     study: optuna.Study | None = None,
+    *,
+    summary_path: Path | None = None,
 ) -> None:
-    """Log the best overall Optuna configuration and diagnostic plots to MLflow.
+    """Log the best overall Optuna configuration, summary artefact, and diagnostic plots to MLflow.
+
+    Summary:
+        Records consolidated Optuna study results, best hyperparameters, `tuning_summary.json`, and diagnostic visualisations once per study.
+
+    Why:
+        Consolidating study logging into a single parent or summary run preserves full lineage whilst eliminating 150+ synchronous per-trial HTTP requests during remote DagsHub tuning.
+
+    How:
+        Delegates metric, artefact, and plot logging via `_record_best_run_body` directly into any active MLflow run, or opens a dedicated `optuna_best_model` run when no parent run is active.
 
     Args:
         best_params: Best hyperparameter configuration.
-        best_value: Best macro PR-AUC achieved.
-        active: Whether MLflow is available.
+        best_value: Best objective score achieved.
+        active: Whether MLflow tracking is reachable and configured.
         study: Optional Optuna study instance for logging optimization plots.
+        summary_path: Optional path to consolidated `tuning_summary.json` artefact.
     """
     if not active:
         return
     try:
-        active_run = mlflow.active_run()
-        if active_run:
-            mlflow.log_metric("best_val_pr_auc", best_value)
-            mlflow.set_tag("optuna.optimization_algorithm", "TPE+ASHA")
-            mlflow.set_tag("optuna.best_trial_number", str(study.best_trial.number) if study else "0")
-            log_optuna_diagnostic_plots(study)
-        else:
-            with mlflow.start_run(run_name="optuna_best_model"):
-                mlflow.log_params(best_params)
-                mlflow.log_metric("best_val_pr_auc", best_value)
-                mlflow.set_tag("optuna.optimization_algorithm", "TPE+ASHA")
-                mlflow.set_tag("pipeline.stage", "Phase1_Step3_Tuning")
-
-                dvc_hash = get_dvc_dataset_hash()
-                if dvc_hash:
-                    mlflow.log_param("dvc_dataset_hash", dvc_hash)
-
-                _apply_git_lineage_tags()
-                log_optuna_diagnostic_plots(study)
+        if mlflow.active_run():
+            _record_best_run_body(best_value, study, summary_path)
+            return
+        with mlflow.start_run(run_name="optuna_best_model"):
+            mlflow.log_params(best_params)
+            mlflow.set_tag("pipeline.stage", "Phase1_Step3_Tuning")
+            dvc_hash = get_dvc_dataset_hash()
+            if dvc_hash:
+                mlflow.log_param("dvc_dataset_hash", dvc_hash)
+            _apply_git_lineage_tags()
+            _record_best_run_body(best_value, study, summary_path)
     except Exception as err:
         logger.debug("Failed to log best run to MLflow: %s", err)
 
@@ -536,21 +674,57 @@ def _run_optuna_study_in_mlflow(
     study: optuna.Study,
     objective: HyperparameterObjective,
     study_name: str,
+    *,
+    reports_dir: Path | None = None,
+    study_fingerprint: str | None = None,
 ) -> bool:
-    """Execute Optuna optimisation under a parent MLflow run when MLflow is active outside an existing run."""
+    """Execute Optuna optimisation under a parent MLflow run when MLflow is active outside an existing run.
+
+    Summary:
+        Runs `study.optimize(...)`, opening a wrapping `optuna_study_<name>` MLflow run when no parent run is active, and exports `tuning_summary.json` for consolidated artefact upload.
+
+    Why:
+        Ensures CLI invocations outside Stage 4 `train` still capture study summary artefacts and best hyperparameters inside a single parent MLflow run without per-trial RPC bursts.
+
+    How:
+        Checks `objective.mlflow_available` and `mlflow.active_run()`, runs `study.optimize`, exports `tuning_summary.json` via `_export_tuning_summary_json`, and invokes `_log_best_run` inside any opened run context.
+
+    Args:
+        study: Configured Optuna study instance.
+        objective: Callable `HyperparameterObjective` evaluating candidate configurations.
+        study_name: Resolved study identifier.
+        reports_dir: Destination directory for consolidated `tuning_summary.json`.
+        study_fingerprint: Multi-factor fingerprint attached to the summary JSON.
+
+    Returns:
+        `True` when `_run_optuna_study_in_mlflow` opened a parent run and logged `_log_best_run`, `False` otherwise.
+    """
     started_study_parent = objective.mlflow_available and mlflow.active_run() is None
     if not started_study_parent:
         study.optimize(objective, n_trials=objective.config.n_trials)
         return False
+    summary_path: Path | None = None
     with mlflow.start_run(run_name=f"optuna_study_{study_name}"):
         study.optimize(objective, n_trials=objective.config.n_trials)
-        with contextlib.suppress(Exception):
+        if reports_dir is not None:
+            summary_path = _export_tuning_summary_json(study, reports_dir, study_fingerprint=study_fingerprint)
+        try:
             mlflow.log_params(study.best_params)
             _apply_git_lineage_tags()
+            if study_fingerprint:
+                mlflow.set_tag("optuna.study_fingerprint", study_fingerprint)
             dvc_hash = get_dvc_dataset_hash()
             if dvc_hash:
                 mlflow.log_param("dvc_dataset_hash", dvc_hash)
-        _log_best_run(study.best_params, study.best_value, objective.mlflow_available, study=study)
+        except Exception as log_err:
+            logger.warning("Failed to record parent study metadata in MLflow: %s", log_err)
+        _log_best_run(
+            study.best_params,
+            study.best_value,
+            objective.mlflow_available,
+            study=study,
+            summary_path=summary_path,
+        )
     return True
 
 
@@ -574,28 +748,24 @@ def tune_hyperparameters(
 ) -> TuningResult:
     r"""Automate Bayesian hyperparameter tuning using Optuna with ASHA pruning and MLflow tracking.
 
+    Summary:
+        Executes fingerprint-isolated Optuna Bayesian optimisation on cached embeddings, exports consolidated summary artefacts, and persists optimal hyperparameters for Stage 4 head training.
+
     Why:
-        Fine-tuning hyperparameters (learning rate, weight decay, dropout, and Class-Balanced Loss $\beta$)
-        interactively or via ad-hoc heuristics leads to suboptimal convergence and poor generalization
-        on long-tailed biological distributions. Automating search via Bayesian Optimization (TPE)
-        guarantees reproducible exploration of the hyperparameter landscape while pruning poor trials
-        early to respect compute budgets.
+        Fine-tuning hyperparameters (learning rate, weight decay, dropout, and Class-Balanced Loss $\beta$) interactively or via ad-hoc heuristics leads to suboptimal convergence and poor generalisation on long-tailed biological distributions. Isolating study names by a multi-factor hash of dataset, backbone, head topology, loss config, and search space prevents TPE contamination across evolving datasets.
 
     How:
-        1. Sets up MLflow tracking URI and experiment if configured.
-        2. Configures `TPESampler` with deterministic PRNG seed and `SuccessiveHalvingPruner`
-           with `min_resource` and `reduction_factor`.
-        3. Instantiates `HyperparameterObjective` and executes `study.optimize` across `n_trials`.
-        4. Logs the optimal parameter configuration and peak Macro PR-AUC to MLflow as a consolidated run.
-        5. Persists optimal parameters to models/checkpoints/best_params.yaml and trials history to reports/tuning_trials.parquet.
-        6. Returns the best parameters dictionary and the full Optuna study object.
+        1. Configures MLflow tracking reachability and multi-factor study fingerprint via `compute_optuna_study_fingerprint`.
+        2. Configures `TPESampler` with deterministic PRNG seed and `SuccessiveHalvingPruner` with `min_resource` and `reduction_factor`.
+        3. Runs `study.optimize` via `_run_optuna_study_in_mlflow` without per-trial DagsHub HTTP bursts unless opted in.
+        4. Persists `best_params.yaml`, `tuning_trials.parquet`, and `tuning_summary.json`, and logs consolidated results to MLflow.
 
     Args:
         data: Pre-computed feature representations and labels.
         num_classes: Total number of target species or taxa categories.
         config: Tuning configuration controlling trials, epochs, batch size, seed, and MLflow.
         checkpoint_dir: Destination directory for best_params.yaml persistence.
-        reports_dir: Destination directory for tuning_trials.parquet export.
+        reports_dir: Destination directory for tuning_trials.parquet and tuning_summary.json export.
 
     Returns:
         TuningResult `(best_params, study)` of the best configuration and the Optuna study.
@@ -606,12 +776,17 @@ def tune_hyperparameters(
 
     storage_uri = _resolve_optuna_storage(cfg.storage_url or settings.optuna.optuna_storage_uri)
     study_prefix = settings.optuna.optuna_study_prefix
-    study_name = cfg.study_name or f"{study_prefix}_{cfg.extractor_name}"
+    fingerprint = compute_optuna_study_fingerprint(data, num_classes, cfg)
+    study_name = cfg.study_name or f"{study_prefix}_{cfg.extractor_name}_{fingerprint}"
 
     if cfg.reset_study and storage_uri:
-        with contextlib.suppress(Exception):
+        try:
             optuna.delete_study(study_name=study_name, storage=storage_uri)
             logger.info("Deleted prior Optuna study '%s' to reset Bayesian history.", study_name)
+        except KeyError:
+            logger.debug("No existing Optuna study '%s' to reset in storage.", study_name)
+        except Exception as del_err:
+            logger.warning("Failed to delete prior Optuna study '%s': %s", study_name, del_err)
 
     sampler = optuna.samplers.TPESampler(seed=cfg.seed)
     pruner = optuna.pruners.SuccessiveHalvingPruner(
@@ -626,6 +801,8 @@ def tune_hyperparameters(
         sampler=sampler,
         pruner=pruner,
     )
+    study.set_user_attr("study_fingerprint", fingerprint)
+    study.set_user_attr("extractor", cfg.extractor_name)
 
     objective = HyperparameterObjective(
         data=data,
@@ -634,15 +811,23 @@ def tune_hyperparameters(
         mlflow_available=mlflow_available,
     )
 
-    started_study_parent = _run_optuna_study_in_mlflow(study, objective, study_name)
+    reports_path = Path(reports_dir)
+    logged_in_parent = _run_optuna_study_in_mlflow(
+        study,
+        objective,
+        study_name,
+        reports_dir=reports_path,
+        study_fingerprint=fingerprint,
+    )
 
     best_params = _with_legacy_param_aliases(study.best_params)
 
     logger.info("Hyperparameter search complete. Best parameters: %s, Best value: %.4f", best_params, study.best_value)
 
     _persist_best_params(study, cfg.extractor_name, Path(checkpoint_dir))
-    _export_trials_history(study, Path(reports_dir))
+    _export_trials_history(study, reports_path)
 
-    if not started_study_parent:
-        _log_best_run(best_params, study.best_value, mlflow_available, study=study)
+    if not logged_in_parent:
+        summary_path = _export_tuning_summary_json(study, reports_path, study_fingerprint=fingerprint)
+        _log_best_run(best_params, study.best_value, mlflow_available, study=study, summary_path=summary_path)
     return TuningResult(best_params=best_params, study=study)

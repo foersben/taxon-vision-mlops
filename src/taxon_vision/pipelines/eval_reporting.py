@@ -43,7 +43,7 @@ from taxon_vision.pipelines.eval_metrics import (
 from taxon_vision.registry.promotion import promote_candidate_model
 from taxon_vision.registry.run_context import resume_parent_mlflow_run
 from taxon_vision.registry.types import ModelPromotionTarget, PromotionCriteria, safe_mlflow_call
-from taxon_vision.service.telemetry_store import get_telemetry_store
+from taxon_vision.service.telemetry_store import try_get_telemetry_store
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +104,105 @@ def resolve_model_version(client: Any, model_name: str, run_id: str, artifact_pa
         return None
 
 
+@dataclass(frozen=True)
+class _TelemetryExchangeability:
+    """Structured outcome of Stage 7 live telemetry lookup and MMD squared exchangeability test."""
+
+    telemetry_reachable: bool
+    live_sample_count: int
+    exchangeability_p_value: float | None
+
+
+def _collect_live_exchangeability(settings: Any, ref_embeddings: np.ndarray | None) -> _TelemetryExchangeability:
+    """Query live production telemetry embeddings and evaluate MMD squared calibration exchangeability.
+
+    Summary:
+        Connects optionally to PostgreSQL telemetry storage without failing fast, computes the RBF kernel MMD squared permutation p-value against reference calibration embeddings when sufficient production traffic exists, and preserves explicit reachability state for Gate 4.
+
+    Why:
+        Swallowing `get_telemetry_store()` connection failures inside a generic `except Exception` previously polluted logs with false `[ERROR] ... Failing fast.` lines whilst collapsing unreachable databases into `live_sample_count = 0` (`insufficient_traffic`). Returning a typed `_TelemetryExchangeability` object enforces truthful Gate 4 attribution (`telemetry_unreachable` vs `insufficient_traffic`).
+
+    How:
+        1. Invokes `try_get_telemetry_store()`; if `None`, logs one warning and returns `telemetry_reachable=False`.
+        2. Queries `store.recent_embeddings` up to `settings.drift.window_size`.
+        3. Runs `compute_mmd2_permutation` once `live_sample_count >= min_telemetry_samples` and at least two reference embeddings exist.
+
+    Args:
+        settings: Loaded application `Settings` instance.
+        ref_embeddings: Optional reference calibration embedding matrix loaded from disk.
+
+    Returns:
+        Frozen `_TelemetryExchangeability` bundling reachability state, sample count, and permutation p-value.
+    """
+    store = try_get_telemetry_store()
+    if store is None:
+        logger.warning(
+            "Stage 7 Gate 4: telemetry PostgreSQL store unreachable; candidate will degrade to @Challenger (gate=telemetry_unreachable)."
+        )
+        return _TelemetryExchangeability(
+            telemetry_reachable=False,
+            live_sample_count=0,
+            exchangeability_p_value=None,
+        )
+
+    live_sample_count = 0
+    exchangeability_p_value: float | None = None
+    try:
+        recent = store.recent_embeddings(limit=settings.drift.window_size)
+    except Exception as err:
+        logger.warning(
+            "Stage 7 Gate 4: telemetry query failed (%s); candidate will degrade to @Challenger (gate=telemetry_unreachable).",
+            err,
+        )
+        return _TelemetryExchangeability(
+            telemetry_reachable=False,
+            live_sample_count=0,
+            exchangeability_p_value=None,
+        )
+
+    if recent is not None:
+        live_sample_count = len(recent)
+        if (
+            live_sample_count >= settings.promotion.min_telemetry_samples
+            and ref_embeddings is not None
+            and len(ref_embeddings) >= 2
+        ):
+            mmd_res = compute_mmd2_permutation(
+                ref_embeddings,
+                recent,
+                max_samples=settings.drift.mmd_max_samples,
+                n_permutations=settings.drift.mmd_permutations,
+                seed=42,
+            )
+            exchangeability_p_value = mmd_res.p_value
+
+    return _TelemetryExchangeability(
+        telemetry_reachable=True,
+        live_sample_count=live_sample_count,
+        exchangeability_p_value=exchangeability_p_value,
+    )
+
+
 def execute_stage7_promotion(payload: MLflowHoldoutLoggingPayload, run_id: str, extractor: str | None) -> bool:
-    """Evaluate candidate against Four-Gate Model Promotion Architecture and update MLflow registry."""
+    """Evaluate candidate against Four-Gate Model Promotion Architecture and update MLflow registry.
+
+    Summary:
+        Evaluates Gate 1-4 metrics (including typed Gate 4 telemetry reachability and exchangeability) across both classifier head and ONNX Model Registry artefacts.
+
+    Why:
+        Decouples statistical holdout verification from registry alias rotation whilst preserving explicit audit visibility when telemetry infrastructure is unavailable.
+
+    How:
+        Computes candidate Macro PR-AUC, collects live exchangeability via `_collect_live_exchangeability`, builds `PromotionCriteria`, and invokes `promote_candidate_model` on registered head and ONNX versions.
+
+    Args:
+        payload: Bundled Stage 7 holdout metrics, latency, per-taxon DataFrame, and artefact paths.
+        run_id: Parent MLflow run identifier owning candidate versions.
+        extractor: Optional vision backbone identifier attached as provenance metadata.
+
+    Returns:
+        True if either registered artefact achieved `@Production`, False otherwise.
+    """
     settings = get_settings()
     prom_cfg = settings.promotion
     mean_pr_auc = (
@@ -115,28 +212,7 @@ def execute_stage7_promotion(payload: MLflowHoldoutLoggingPayload, run_id: str, 
     )
 
     ref_embeddings = load_reference_calibration_embeddings(Path("data/embeddings/cal_embeddings.pt"))
-    live_sample_count = 0
-    exchangeability_p_value: float | None = None
-    try:
-        store = get_telemetry_store()
-        recent = store.recent_embeddings(limit=settings.drift.window_size)
-        if recent is not None:
-            live_sample_count = len(recent)
-            if (
-                live_sample_count >= prom_cfg.min_telemetry_samples
-                and ref_embeddings is not None
-                and len(ref_embeddings) >= 2
-            ):
-                mmd_res = compute_mmd2_permutation(
-                    ref_embeddings,
-                    recent,
-                    max_samples=settings.drift.mmd_max_samples,
-                    n_permutations=settings.drift.mmd_permutations,
-                    seed=42,
-                )
-                exchangeability_p_value = mmd_res.p_value
-    except Exception as err:
-        logger.debug("Telemetry exchangeability check skipped: %s", err)
+    exchangeability = _collect_live_exchangeability(settings, ref_embeddings)
 
     criteria = PromotionCriteria(
         candidate_pr_auc=mean_pr_auc,
@@ -144,8 +220,9 @@ def execute_stage7_promotion(payload: MLflowHoldoutLoggingPayload, run_id: str, 
         empirical_coverage=payload.eval_result.empirical_coverage,
         nominal_coverage=payload.eval_result.nominal_coverage,
         p95_latency_ms=payload.latency_profile.p95_ms,
-        exchangeability_p_value=exchangeability_p_value,
-        live_sample_count=live_sample_count,
+        exchangeability_p_value=exchangeability.exchangeability_p_value,
+        live_sample_count=exchangeability.live_sample_count,
+        telemetry_reachable=exchangeability.telemetry_reachable,
         quantization_drop_tol=prom_cfg.quantization_drop_tol,
         coverage_tolerance=prom_cfg.coverage_tolerance,
         latency_slo_ms=prom_cfg.latency_slo_ms,

@@ -84,6 +84,7 @@ spec:
     MLFLOW_TRACKING_PASSWORD = credentials('dagshub-token')
     MLFLOW_TRACKING_URI = 'https://dagshub.com/foersben/taxon-vision-mlops.mlflow'
     PYTHONUNBUFFERED = '1'
+    GIT_PYTHON_REFRESH = 'quiet'
     OMP_NUM_THREADS = '4'
     MKL_NUM_THREADS = '4'
     OPENBLAS_NUM_THREADS = '4'

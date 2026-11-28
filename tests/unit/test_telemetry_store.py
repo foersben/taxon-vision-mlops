@@ -34,6 +34,7 @@ from taxon_vision.service.telemetry_store import (
     close_telemetry_store,
     get_telemetry_store,
     set_telemetry_store,
+    try_get_telemetry_store,
 )
 
 client = TestClient(app)
@@ -181,6 +182,26 @@ def test_get_telemetry_store_fails_fast_when_offline(monkeypatch: pytest.MonkeyP
 
     with pytest.raises(RuntimeError, match="Failed to connect to PostgreSQL"):
         get_telemetry_store()
+
+
+def test_try_get_telemetry_store_returns_none_with_warning_when_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify try_get_telemetry_store returns None and logs WARNING without ERROR when PostgreSQL is offline."""
+    import logging
+
+    monkeypatch.setenv("TAXON_TELEMETRY_DATABASE_URL", "postgresql://invalid-host.local:5432/bad_db")
+    monkeypatch.setenv("TAXON_TELEMETRY_ALLOW_IN_MEMORY_FALLBACK", "false")
+    reset_settings()
+    close_telemetry_store()
+
+    with caplog.at_level(logging.WARNING, logger="taxon_vision.service.telemetry_store"):
+        store = try_get_telemetry_store()
+
+    assert store is None
+    assert any(rec.levelno == logging.WARNING and "unreachable" in rec.message for rec in caplog.records)
+    assert not any(rec.levelno >= logging.ERROR for rec in caplog.records)
 
 
 def test_get_telemetry_store_activates_bounded_fallback_when_gated(monkeypatch: pytest.MonkeyPatch) -> None:

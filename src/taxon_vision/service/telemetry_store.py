@@ -16,7 +16,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -475,16 +475,55 @@ _POOL_INSTANCE: ConnectionPool | None = None
 _INIT_LOCK = threading.Lock()
 
 
+def _build_postgres_pool(dsn: str, settings: Any) -> ConnectionPool:
+    """Open and validate connectivity for a bounded psycopg 3 connection pool.
+
+    Summary:
+        Normalises the SQLAlchemy-compatible database URL for libpq, constructs a bounded `ConnectionPool`, and blocks briefly on `pool.wait()` to assert live database reachability.
+
+    Why:
+        Sharing one pool-bootstrap helper between `get_telemetry_store` (fail-fast ASGI serving) and `try_get_telemetry_store` (optional Stage 7 promotion audit) eliminates duplicated initialisation and socket-cleanup logic.
+
+    How:
+        Replaces `postgresql+psycopg://` with `postgresql://`, opens a `ConnectionPool`, waits up to `min(2.0, timeout_seconds)`, and deterministically closes the pool before re-raising if connectivity verification fails.
+
+    Args:
+        dsn: Configured PostgreSQL connection URL.
+        settings: Application `Settings` container supplying `telemetry` pool sizing and timeouts.
+
+    Returns:
+        Ready-to-query `ConnectionPool` instance.
+
+    Raises:
+        Exception: Propagates psycopg pool initialisation or timeout exceptions after closing any partial pool handle.
+    """
+    conninfo = dsn.replace("postgresql+psycopg://", "postgresql://", 1)
+    pool = ConnectionPool(
+        conninfo=conninfo,
+        min_size=settings.telemetry.pool_min_size,
+        max_size=settings.telemetry.pool_max_size,
+        timeout=settings.telemetry.timeout_seconds,
+        open=True,
+    )
+    try:
+        pool.wait(timeout=min(2.0, settings.telemetry.timeout_seconds))
+    except Exception:
+        pool.close()
+        raise
+    return pool
+
+
 def get_telemetry_store() -> TelemetryStore:
     """Provide a singleton TelemetryStore instance.
+
+    Summary:
+        Returns the configured process-wide `TelemetryStore` singleton, enforcing strict fail-fast connectivity unless `allow_in_memory_fallback` is explicitly enabled.
 
     Why:
         Centralises database connection pool management across the ASGI application lifecycle. Prevents redundant connection pool allocations and ensures consistent telemetry routing throughout the service.
 
     How:
-        Inspects the module-level singleton instance using thread-safe double-checked locking. If uninitialised, reads database settings from application configuration, normalises the DSN for libpq URI compatibility, attempts to instantiate a bounded psycopg 3 ConnectionPool, and verifies connectivity via pool.wait. If the database connection fails:
-        1. When `allow_in_memory_fallback` is False (default), fails fast by raising a RuntimeError to avoid masking database connection outages.
-        2. When `allow_in_memory_fallback` is True, instantiates a BoundedInMemoryTelemetryStore capped at `fallback_buffer_size` whilst logging an operational warning.
+        Inspects the module-level singleton instance using thread-safe double-checked locking. If uninitialised, attempts `_build_postgres_pool` verification. If the database connection fails: 1. When `allow_in_memory_fallback` is False (default), fails fast by raising a `RuntimeError` to avoid masking database connection outages. 2. When `allow_in_memory_fallback` is True, instantiates a `BoundedInMemoryTelemetryStore` capped at `fallback_buffer_size` whilst logging an operational warning.
 
     Returns:
         Configured TelemetryStore instance adhering to the protocol.
@@ -502,25 +541,11 @@ def get_telemetry_store() -> TelemetryStore:
 
         settings = get_settings()
         dsn = settings.telemetry.database_url
-        # Normalise SQLAlchemy-style URI scheme to standard libpq URI for psycopg 3
-        conninfo = dsn.replace("postgresql+psycopg://", "postgresql://", 1)
-        pool: ConnectionPool | None = None
         try:
-            pool = ConnectionPool(
-                conninfo=conninfo,
-                min_size=settings.telemetry.pool_min_size,
-                max_size=settings.telemetry.pool_max_size,
-                timeout=settings.telemetry.timeout_seconds,
-                open=True,
-            )
-            pool.wait(timeout=min(2.0, settings.telemetry.timeout_seconds))
-            _POOL_INSTANCE = pool
+            _POOL_INSTANCE = _build_postgres_pool(dsn, settings)
             _STORE_INSTANCE = PostgresTelemetryStore(_POOL_INSTANCE)
             logger.info("Initialized PostgresTelemetryStore connected to %s", dsn.split("@")[-1])
         except Exception as err:
-            if pool is not None:
-                pool.close()
-
             if not settings.telemetry.allow_in_memory_fallback:
                 logger.error(
                     "PostgreSQL connection pool failed (%s) and allow_in_memory_fallback is disabled. Failing fast.",
@@ -540,6 +565,44 @@ def get_telemetry_store() -> TelemetryStore:
             _STORE_INSTANCE = BoundedInMemoryTelemetryStore(maxlen=settings.telemetry.fallback_buffer_size)
 
     return _STORE_INSTANCE
+
+
+def try_get_telemetry_store() -> TelemetryStore | None:
+    """Attempt optional PostgreSQL telemetry store resolution without raising or emitting fail-fast errors.
+
+    Summary:
+        Resolves the active `TelemetryStore` when PostgreSQL is reachable and returns `None` with a single `WARNING` when the database is offline or unconfigured.
+
+    Why:
+        Batch evaluation consumers such as Stage 7 Gate 4 promotion must distinguish an unreachable telemetry database (`telemetry_unreachable`) from an empty live-traffic table (`insufficient_traffic`) without triggering spurious `[ERROR] ... Failing fast.` log pollution or masking outages behind an in-memory buffer.
+
+    How:
+        Returns the cached `_STORE_INSTANCE` immediately if populated; otherwise acquires `_INIT_LOCK`, probes `_build_postgres_pool` against `settings.telemetry.database_url`, caches `PostgresTelemetryStore` on success, and logs a single structured warning whilst returning `None` on failure.
+
+    Returns:
+        Connected `TelemetryStore` instance if available, otherwise `None`.
+    """
+    global _STORE_INSTANCE, _POOL_INSTANCE
+    if _STORE_INSTANCE is not None:
+        return _STORE_INSTANCE
+
+    with _INIT_LOCK:
+        if _STORE_INSTANCE is not None:
+            return _STORE_INSTANCE
+
+        settings = get_settings()
+        dsn = settings.telemetry.database_url
+        try:
+            _POOL_INSTANCE = _build_postgres_pool(dsn, settings)
+            _STORE_INSTANCE = PostgresTelemetryStore(_POOL_INSTANCE)
+            logger.info("Initialized PostgresTelemetryStore connected to %s", dsn.split("@")[-1])
+            return _STORE_INSTANCE
+        except Exception as err:
+            logger.warning(
+                "Telemetry PostgreSQL store unreachable (%s); returning None for optional consumer.",
+                err,
+            )
+            return None
 
 
 def set_telemetry_store(store: TelemetryStore | None) -> None:

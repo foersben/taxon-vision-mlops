@@ -286,8 +286,10 @@ class TuningConfig:
         storage_url: Optional database storage URI for study persistence.
         study_name: Optional study identifier string.
         reset_study: Whether to purge prior trial records before starting.
-        min_resource: Minimum resource allocation for successive halving pruning.
-        reduction_factor: Reduction factor for successive halving pruning.
+        dropout_min: Minimum dropout probability explored during TPE sampling.
+        dropout_max: Maximum dropout probability explored during TPE sampling.
+        val_loss_penalty: Non-negative damping factor penalising high validation cross-entropy loss.
+        log_individual_trials: Whether to open a nested MLflow run for every individual Optuna trial; disabled by default to eliminate synchronous per-trial HTTP RPC overhead against remote DagsHub tracking.
     """
 
     n_trials: int = 20
@@ -309,6 +311,7 @@ class TuningConfig:
     dropout_min: float = 0.15
     dropout_max: float = 0.50
     val_loss_penalty: float = 0.05
+    log_individual_trials: bool = False
 
 
 @dataclass(frozen=True)

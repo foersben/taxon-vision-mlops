@@ -338,3 +338,82 @@ def test_resolve_tier_hyperparameters(
     )
     assert tier3_res.hyperparameter_source == "params_yaml_default"
     assert tier3_res.learning_rate == 0.001
+
+
+def test_compute_optuna_study_fingerprint_sensitivity(synthetic_split: EmbeddingSplit) -> None:
+    """Verify compute_optuna_study_fingerprint is deterministic and sensitive to dataset, architecture, loss, and space."""
+    from taxon_vision.models.training.tuning import compute_optuna_study_fingerprint
+
+    base_cfg = TuningConfig(extractor_name="dinov3", val_loss_penalty=0.05, lr_max=5e-3)
+    fp_base = compute_optuna_study_fingerprint(synthetic_split, 2, base_cfg)
+    assert fp_base == compute_optuna_study_fingerprint(synthetic_split, 2, base_cfg)
+    assert len(fp_base) == 10
+
+    mutated_emb = synthetic_split.train_embeddings.clone()
+    mutated_emb[0, 0] += 1.0
+    split_changed = EmbeddingSplit(
+        train_embeddings=mutated_emb,
+        train_labels=synthetic_split.train_labels,
+        val_embeddings=synthetic_split.val_embeddings,
+        val_labels=synthetic_split.val_labels,
+        samples_per_class=synthetic_split.samples_per_class,
+    )
+    assert compute_optuna_study_fingerprint(split_changed, 2, base_cfg) != fp_base
+    assert compute_optuna_study_fingerprint(synthetic_split, 3, base_cfg) != fp_base
+    assert compute_optuna_study_fingerprint(synthetic_split, 2, TuningConfig(extractor_name="bioclip-2")) != fp_base
+    assert compute_optuna_study_fingerprint(synthetic_split, 2, TuningConfig(val_loss_penalty=0.1)) != fp_base
+    assert compute_optuna_study_fingerprint(synthetic_split, 2, TuningConfig(lr_max=1e-2)) != fp_base
+
+
+def test_tune_hyperparameters_fingerprinted_and_consolidated_summary(
+    synthetic_split: EmbeddingSplit,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fingerprinted study name, suppressed per-trial MLflow runs, and tuning_summary.json export."""
+    import json
+
+    from taxon_vision.models.training.tuning import compute_optuna_study_fingerprint
+
+    mock_start_run = MagicMock()
+    monkeypatch.setattr("taxon_vision.models.training.tuning._setup_mlflow", lambda _cfg=None: True)
+    monkeypatch.setattr(mlflow, "start_run", mock_start_run)
+    monkeypatch.setattr(mlflow, "log_params", MagicMock())
+    monkeypatch.setattr(mlflow, "log_param", MagicMock())
+    monkeypatch.setattr(mlflow, "log_metric", MagicMock())
+    monkeypatch.setattr(mlflow, "set_tag", MagicMock())
+    monkeypatch.setattr(mlflow, "log_artifact", MagicMock())
+    monkeypatch.setattr("taxon_vision.models.training.tuning.log_optuna_diagnostic_plots", MagicMock())
+    monkeypatch.setattr("taxon_vision.models.training.tuning.get_dvc_dataset_hash", lambda: "hash123")
+
+    cfg = TuningConfig(
+        n_trials=2,
+        epochs_per_trial=1,
+        batch_size=16,
+        seed=42,
+        extractor_name="dinov3",
+        storage_url=None,
+    )
+    expected_fp = compute_optuna_study_fingerprint(synthetic_split, 2, cfg)
+
+    _, study = tune_hyperparameters(
+        data=synthetic_split,
+        num_classes=2,
+        config=cfg,
+        checkpoint_dir=tmp_path / "ckpt",
+        reports_dir=tmp_path / "reports",
+    )
+
+    assert study.study_name.endswith(f"_dinov3_{expected_fp}")
+    assert study.user_attrs["study_fingerprint"] == expected_fp
+    trial_run_calls = [
+        call for call in mock_start_run.call_args_list if str(call.kwargs.get("run_name", "")).startswith("trial_")
+    ]
+    assert trial_run_calls == []
+
+    summary_file = tmp_path / "reports" / "tuning_summary.json"
+    assert summary_file.is_file()
+    summary = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert summary["study_fingerprint"] == expected_fp
+    assert summary["n_trials_total"] == 2
+    assert len(summary["top_trials"]) >= 1

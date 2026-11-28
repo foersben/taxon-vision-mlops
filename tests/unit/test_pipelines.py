@@ -735,3 +735,21 @@ def test_evaluate_cli_with_mlflow_logging(tmp_path: Path, monkeypatch: pytest.Mo
     assert mock_log_model.called
     assert mock_log_model.call_args[1]["artifact_path"] == "pyfunc_model"
     assert mock_vis.called
+
+
+def test_configure_pipeline_logging_clamps_http_clients() -> None:
+    """Verify httpx/httpcore loggers clamp to WARNING under INFO mode whilst unlocking under DEBUG."""
+    import logging
+
+    from taxon_vision.pipelines._logging import configure_pipeline_logging
+
+    configure_pipeline_logging(level=logging.INFO)
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+    configure_pipeline_logging(level=logging.DEBUG)
+    assert logging.getLogger("httpx").level == logging.DEBUG
+    assert logging.getLogger("httpcore").level == logging.DEBUG
+
+    # Reset back to standard INFO clamping so subsequent test suites stay quiet
+    configure_pipeline_logging(level=logging.INFO)

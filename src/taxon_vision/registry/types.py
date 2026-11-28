@@ -90,7 +90,17 @@ class ONNXModelLogSpec:
 
 @dataclass(frozen=True)
 class PromotionCriteria:
-    """Strongly typed evaluation gates and thresholds governing candidate model promotion."""
+    """Strongly typed evaluation gates and thresholds governing candidate model promotion.
+
+    Summary:
+        Encapsulates predictive viability, INT8 fidelity, conformal coverage, serving latency SLO, live telemetry reachability, and kernel MMD squared exchangeability measurements for Four-Gate promotion evaluation.
+
+    Why:
+        Prevents raw positional parameter proliferation across Stage 7 promotion gates whilst carrying explicit reachability state (`telemetry_reachable`) so unreachable databases are never conflated with zero production traffic.
+
+    How:
+        Stores frozen scalar gate measurements and tolerance ceilings consumed by `evaluate_promotion_gates`.
+    """
 
     candidate_pr_auc: float
     fp32_to_int8_drop: float
@@ -99,6 +109,7 @@ class PromotionCriteria:
     p95_latency_ms: float
     exchangeability_p_value: float | None = None
     live_sample_count: int = 0
+    telemetry_reachable: bool = True
     quantization_drop_tol: float = 0.03
     coverage_tolerance: float = 0.05
     latency_slo_ms: float = 350.0

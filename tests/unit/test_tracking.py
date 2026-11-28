@@ -761,6 +761,24 @@ def test_evaluate_promotion_gates_gate4_insufficient_traffic() -> None:
     assert verdict.failed_gate == "gate_4_traffic_volume"
 
 
+def test_evaluate_promotion_gates_gate4_telemetry_unreachable() -> None:
+    """Verify unreachable telemetry yields gate='telemetry_unreachable' rather than 'insufficient_traffic'."""
+    criteria = PromotionCriteria(
+        candidate_pr_auc=0.90,
+        fp32_to_int8_drop=0.01,
+        empirical_coverage=0.96,
+        nominal_coverage=0.95,
+        p95_latency_ms=45.0,
+        live_sample_count=0,
+        telemetry_reachable=False,
+        min_telemetry_samples=50,
+    )
+    verdict = evaluate_promotion_gates(criteria, incumbent_pr_auc=0.85)
+    assert verdict.alias == PromotionAlias.CHALLENGER
+    assert verdict.gate == "telemetry_unreachable"
+    assert verdict.failed_gate == "gate_4_telemetry_unreachable"
+
+
 def test_evaluate_promotion_gates_gate4_drift_detected() -> None:
     """Verify candidate is staged as @Challenger when MMD squared permutation test detects distribution drift."""
     criteria = PromotionCriteria(

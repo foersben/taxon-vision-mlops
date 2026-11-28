@@ -57,8 +57,37 @@ def _attach_debug_file_handler(root: logging.Logger, log_file: Path | str) -> No
     root.addHandler(file_handler)
 
 
+def _clamp_noisy_third_party_loggers(level: int) -> None:
+    """Clamp verbose HTTP client loggers to WARNING unless explicit DEBUG tracing is active.
+
+    Summary:
+        Elevates `httpx` and `httpcore` logger thresholds to `logging.WARNING` during normal `INFO` pipeline runs whilst keeping full tracebacks and debug wire logs unlocked when `level <= logging.DEBUG`.
+
+    Why:
+        Stage 3 S3 image streaming emits an `INFO` log line per individual `200 OK` JPEG download, flooding DVC/Jenkins stdout and Promtail streams with thousands of redundant lines whilst preserving actionable HTTP warnings and errors.
+
+    How:
+        Sets `logging.DEBUG` when `level <= logging.DEBUG` and `logging.WARNING` otherwise on `httpx` and `httpcore`; leaves `git.cmd` untouched so subprocess issues remain visible until resolved at their source.
+
+    Args:
+        level: Requested console verbosity level for the pipeline entrypoint.
+    """
+    target_level = logging.DEBUG if level <= logging.DEBUG else logging.WARNING
+    for logger_name in ("httpx", "httpcore"):
+        logging.getLogger(logger_name).setLevel(target_level)
+
+
 def configure_pipeline_logging(level: int = logging.INFO, log_file: Path | str | None = None) -> None:
     """Configure unified stdout pipeline logging and an optional debug log file.
+
+    Summary:
+        Routes root logging through a single `sys.stdout` stream handler formatted cleanly for humans locally or single-line NDJSON in container pods, whilst optionally attaching a `DEBUG` file handler and clamping noisy HTTP client loggers.
+
+    Why:
+        Centralising bootstrap eliminates split `stdout`/`stderr` interleaving, preserves active pytest capture handlers, and keeps container log streams readable.
+
+    How:
+        Adjusts root and console levels, ensures a single `sys.stdout` handler via `_find_stdout_handler`, binds `_build_stdout_formatter()`, clamps verbose HTTP loggers via `_clamp_noisy_third_party_loggers`, and attaches any requested `FileHandler`.
 
     Args:
         level: Base severity threshold applied to root and console loggers.
@@ -76,6 +105,7 @@ def configure_pipeline_logging(level: int = logging.INFO, log_file: Path | str |
 
     console_handler.setLevel(level)
     console_handler.setFormatter(_build_stdout_formatter())
+    _clamp_noisy_third_party_loggers(level)
 
     if log_file:
         _attach_debug_file_handler(root, log_file)

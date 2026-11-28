@@ -7,6 +7,8 @@ set -euo pipefail
 
 export PATH="/root/.pixi/bin:$PATH"
 export PYTHONUNBUFFERED=1
+export GIT_PYTHON_REFRESH="quiet"
+export MLFLOW_GIT_COMMIT="${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}"
 export TAXON_OPTUNA_STORAGE_URI="${TAXON_OPTUNA_STORAGE_URI:-sqlite:////workspace/optuna/optuna_studies.db}"
 
 USE_LOCAL_SEAWEEDFS=false
@@ -187,9 +189,27 @@ persist_host_volumes_and_remotes() {
     echo ">>> Pipeline artefacts synced to host volume, SeaweedFS, and DagsHub."
 }
 
+configure_cluster_databases() {
+    local k8s_tel_url k8s_opt_url
+    k8s_tel_url="$(kubectl get secret taxon-vision-secrets -n taxon-vision -o jsonpath='{.data.TELEMETRY_DATABASE_URL}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    k8s_opt_url="$(kubectl get secret taxon-vision-secrets -n taxon-vision -o jsonpath='{.data.OPTUNA_STORAGE_URI}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+
+    if [ -n "${k8s_tel_url}" ] && [ -z "${TAXON_TELEMETRY__DATABASE_URL:-}" ]; then
+        export TAXON_TELEMETRY__DATABASE_URL="${k8s_tel_url}"
+        echo ">>> Hydrated TAXON_TELEMETRY__DATABASE_URL from taxon-vision-secrets (taxon-vision)."
+    fi
+
+    if [ -n "${k8s_opt_url}" ]; then
+        export TAXON_OPTUNA__OPTUNA_STORAGE_URI="${k8s_opt_url}"
+        export TAXON_OPTUNA_STORAGE_URI="${k8s_opt_url}"
+        echo ">>> Hydrated Optuna PostgreSQL storage URI from taxon-vision-secrets (taxon-vision)."
+    fi
+}
+
 main() {
     setup_toolchain
     configure_seaweedfs_remote
+    configure_cluster_databases
     prime_host_caches
     hydrate_missing_dvc_artifacts
     apply_runtime_params_and_expansions
