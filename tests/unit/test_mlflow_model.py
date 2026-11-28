@@ -241,3 +241,62 @@ def test_mlflow_pyfunc_save_and_load(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert isinstance(preds, pd.DataFrame)
     assert len(preds) == 1
     assert preds.iloc[0]["top1_taxon"] == "Taxon Alpha"
+
+
+def test_mlflow_pyfunc_signature_roundtrip_dataframe_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify explicit PyFunc ModelSignature survives save_model/load_model round-trip for base64 DataFrame inputs."""
+    from taxon_vision.registry.types import build_pyfunc_signature
+
+    onnx_file = tmp_path / "model.onnx"
+    onnx_file.write_bytes(b"dummy_onnx")
+    calib_file = tmp_path / "conformal_config.yaml"
+    calib_file.write_text("calibration:\n  q_hat: 0.1\n  alpha: 0.05\n  tau_ood: -10.0\n", encoding="utf-8")
+    catalog_file = tmp_path / "taxa_catalog.yaml"
+    catalog_file.write_text(
+        "taxa:\n  - scientific_name: Taxon Alpha\n    common_name: Alpha\n",
+        encoding="utf-8",
+    )
+
+    mock_engine = MagicMock()
+    mock_engine.predict_outputs.return_value = InferenceOutputs(
+        logits=np.array([[3.0, 0.1]], dtype=np.float32),
+        embeddings=np.random.randn(1, 384).astype(np.float32),
+    )
+    monkeypatch.setattr("taxon_vision.inference.mlflow_model.ONNXInferenceEngine", lambda _p: mock_engine)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (224, 224), (80, 120, 160)).save(buf, format="JPEG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    payload_df = pd.DataFrame({"image_base64": [b64]})
+
+    model_dir = tmp_path / "signed_pyfunc_model"
+    mlflow.pyfunc.save_model(
+        path=str(model_dir),
+        python_model=TaxonVisionPyFuncModel(),
+        artifacts={
+            "onnx_model": str(onnx_file),
+            "conformal_config": str(calib_file),
+            "taxa_catalog": str(catalog_file),
+        },
+        signature=build_pyfunc_signature(),
+    )
+
+    loaded = mlflow.pyfunc.load_model(str(model_dir))
+    preds = loaded.predict(payload_df)
+    assert isinstance(preds, pd.DataFrame)
+    assert list(preds.columns) == [
+        "top1_taxon",
+        "top1_common_name",
+        "top1_confidence",
+        "conformal_set",
+        "set_size",
+        "ood_energy",
+        "is_ood",
+        "requires_review",
+    ]
+    assert preds.iloc[0]["top1_taxon"] == "Taxon Alpha"
+    assert isinstance(preds.iloc[0]["conformal_set"], list)
+    assert isinstance(bool(preds.iloc[0]["requires_review"]), bool)

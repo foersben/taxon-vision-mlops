@@ -332,6 +332,7 @@ class MLflowTracker:
                 signature=signature,
                 input_example=input_example,
                 pip_requirements=pip_reqs,
+                serialization_format="pickle",
                 **extra_kwargs,
             )
         except Exception as err:
@@ -341,6 +342,15 @@ class MLflowTracker:
     @classmethod
     def log_onnx_model(cls, spec: ONNXModelLogSpec) -> Any:
         """Register a fused ONNX model graph with explicit NCHW tensor signature into MLflow.
+
+        Summary:
+            Loads/validates the exported ONNX graph proto, builds an explicit dual-output tensor signature (`logits` and `embeddings`), and logs the artefact to MLflow 3 using `name=`.
+
+        Why:
+            Using MLflow 3's `name=` parameter aligns ONNX logging with first-class `LoggedModel` entities without triggering deprecated `artifact_path=` warnings, whilst explicit tensor shapes prevent dynamic serving signature guesswork.
+
+        How:
+            Inspects `settings.model.image_size` fallback, asserts `spec.num_classes`, synthesises an NCHW `input_example` if absent, loads `onnx.ModelProto` from disk when passed a path, and calls `mlflow.onnx.log_model(..., name=spec.artifact_path, ...)`.
 
         Args:
             spec: Strongly typed `ONNXModelLogSpec` bundling graph/path, dimensions, and signature metadata.
@@ -371,7 +381,7 @@ class MLflowTracker:
         try:
             return mlflow.onnx.log_model(
                 onnx_model=model_proto,
-                artifact_path=spec.artifact_path,
+                name=spec.artifact_path,
                 registered_model_name=spec.registered_model_name,
                 signature=signature,
                 input_example=input_example,

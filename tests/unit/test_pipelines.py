@@ -697,11 +697,14 @@ def test_evaluate_cli_with_mlflow_logging(tmp_path: Path, monkeypatch: pytest.Mo
     mock_log_metrics = MagicMock()
     mock_log_table = MagicMock()
     mock_log_model = MagicMock()
+    mock_eval = MagicMock()
     mock_vis = MagicMock()
 
+    monkeypatch.setattr(mlflow, "log_input", MagicMock())
     monkeypatch.setattr(mlflow, "log_metrics", mock_log_metrics)
     monkeypatch.setattr(mlflow, "log_table", mock_log_table)
     monkeypatch.setattr(mlflow.pyfunc, "log_model", mock_log_model)
+    monkeypatch.setattr(mlflow.models, "evaluate", mock_eval)
     monkeypatch.setattr("taxon_vision.pipelines.eval_reporting.log_holdout_visualizations", mock_vis)
 
     pareto_json = tmp_path / "pareto_results.json"
@@ -733,7 +736,12 @@ def test_evaluate_cli_with_mlflow_logging(tmp_path: Path, monkeypatch: pytest.Mo
     assert mock_log_table.called
     assert mock_log_table.call_args[1]["artifact_file"] == "reports/per_taxon_holdout_audit.json"
     assert mock_log_model.called
-    assert mock_log_model.call_args[1]["artifact_path"] == "pyfunc_model"
+    assert mock_log_model.call_args[1]["name"] == "pyfunc_model"
+    assert mock_log_model.call_args[1]["signature"] is not None
+    assert mock_eval.called
+    default_eval_cfg = mock_eval.call_args[1]["evaluator_config"]["default"]
+    assert default_eval_cfg["log_model_explainability"] is False
+    assert default_eval_cfg["label_list"] == list(range(10))
     assert mock_vis.called
 
 

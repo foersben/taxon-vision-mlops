@@ -42,7 +42,12 @@ from taxon_vision.pipelines.eval_metrics import (
 )
 from taxon_vision.registry.promotion import promote_candidate_model
 from taxon_vision.registry.run_context import resume_parent_mlflow_run
-from taxon_vision.registry.types import ModelPromotionTarget, PromotionCriteria, safe_mlflow_call
+from taxon_vision.registry.types import (
+    ModelPromotionTarget,
+    PromotionCriteria,
+    build_pyfunc_signature,
+    safe_mlflow_call,
+)
 from taxon_vision.service.telemetry_store import try_get_telemetry_store
 
 logger = logging.getLogger(__name__)
@@ -89,7 +94,26 @@ def load_reference_calibration_embeddings(cal_path: Path) -> np.ndarray | None:
 
 
 def resolve_model_version(client: Any, model_name: str, run_id: str, artifact_path: str) -> str | None:
-    """Resolve registered model version for the given run, or register candidate artifact."""
+    """Resolve registered model version for the given run, or register candidate artefact.
+
+    Summary:
+        Looks up an existing Model Registry version created alongside `name=` logging via `search_model_versions`, falling back cleanly to `mlflow.register_model` when prior registration was skipped.
+
+    Why:
+        MLflow 3 `LoggedModel` registration (`name=...`) binds registered versions directly to the `run_id`, making search-first resolution reliable whilst retaining URI registration fallback for external runs.
+
+    How:
+        Queries `client.search_model_versions` filtered by `model_name` and `run_id`, returning the first matching version string; if empty, invokes `mlflow.register_model` against `runs:/{run_id}/{artifact_path}`.
+
+    Args:
+        client: Initialised `MlflowClient` tracking handle.
+        model_name: Target registered model name.
+        run_id: Active or resumed parent MLflow run identifier.
+        artifact_path: Run-relative model name or artefact path fallback.
+
+    Returns:
+        Resolved registered model version string, or `None` if both lookup and registration fail.
+    """
     try:
         versions = client.search_model_versions(f"name='{model_name}' and run_id='{run_id}'")
         if versions:
@@ -273,9 +297,10 @@ def _log_pyfunc_and_promotion(payload: MLflowHoldoutLoggingPayload, ctx: Any) ->
             artifacts["taxa_catalog"] = str(catalog_path)
 
         mlflow.pyfunc.log_model(
-            artifact_path="pyfunc_model",
+            name="pyfunc_model",
             python_model=TaxonVisionPyFuncModel(),
             artifacts=artifacts,
+            signature=build_pyfunc_signature(),
         )
 
     safe_mlflow_call("log_pyfunc_model", _log_pyfunc)
@@ -294,6 +319,33 @@ def _log_pyfunc_and_promotion(payload: MLflowHoldoutLoggingPayload, ctx: Any) ->
     safe_mlflow_call("log_stage7_promotion_status", _log_status)
 
 
+def _evaluate_test_dataset(payload: MLflowHoldoutLoggingPayload, test_ds: Any) -> None:
+    """Execute `mlflow.models.evaluate` on the registered holdout dataset with explicit class labels."""
+
+    def _predict_fn(x: Any) -> np.ndarray:
+        arr = x.to_numpy() if isinstance(x, pd.DataFrame) else np.asarray(x)
+        return np.argmax(arr, axis=1)
+
+    num_classes = int(payload.eval_result.logits.shape[1]) if payload.eval_result.logits.ndim == 2 else 2
+    label_list = list(range(num_classes))
+    safe_mlflow_call(
+        "mlflow_models_evaluate",
+        lambda: mlflow.models.evaluate(  # type: ignore[no-untyped-call]
+            model=_predict_fn,
+            data=test_ds,
+            model_type="classifier",
+            evaluators=["default"],
+            evaluator_config={
+                "default": {
+                    "log_model_explainability": False,
+                    "metric_prefix": "test_",
+                    "label_list": label_list,
+                }
+            },
+        ),
+    )
+
+
 def log_holdout_audit_to_mlflow(payload: MLflowHoldoutLoggingPayload) -> None:
     """Log holdout datasets, metrics, pyfunc model, per-taxon table, and visualisations to MLflow."""
     with resume_parent_mlflow_run() as ctx:
@@ -303,7 +355,7 @@ def log_holdout_audit_to_mlflow(payload: MLflowHoldoutLoggingPayload) -> None:
         def _register_test_dataset() -> Any | None:
             ds = mlflow.data.from_numpy(  # type: ignore[attr-defined]
                 features=payload.eval_result.logits,
-                targets=payload.eval_result.labels,
+                targets=np.asarray(payload.eval_result.labels, dtype=np.int64),
                 name="test_embeddings",
             )
             mlflow.log_input(ds, context="testing")
@@ -312,21 +364,7 @@ def log_holdout_audit_to_mlflow(payload: MLflowHoldoutLoggingPayload) -> None:
         test_ds = safe_mlflow_call("log_test_dataset_lineage", _register_test_dataset)
 
         if test_ds is not None:
-
-            def _predict_fn(x: Any) -> np.ndarray:
-                arr = x.to_numpy() if isinstance(x, pd.DataFrame) else np.asarray(x)
-                return np.argmax(arr, axis=1)
-
-            safe_mlflow_call(
-                "mlflow_models_evaluate",
-                lambda: mlflow.models.evaluate(  # type: ignore[no-untyped-call]
-                    model=_predict_fn,
-                    data=test_ds,
-                    model_type="classifier",
-                    evaluators=["default"],
-                    evaluator_config={"default": {"log_explainer": False, "metric_prefix": "test_"}},
-                ),
-            )
+            _evaluate_test_dataset(payload, test_ds)
 
         eval_res = payload.eval_result
         lat = payload.latency_profile

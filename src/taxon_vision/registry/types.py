@@ -21,7 +21,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 from mlflow.models import ModelSignature
-from mlflow.types.schema import Schema, TensorSpec
+from mlflow.types.schema import Array, ColSpec, DataType, Schema, TensorSpec
 from torch import nn
 
 from taxon_vision.config.loader import get_settings
@@ -216,6 +216,37 @@ def build_onnx_signature(num_classes: int, image_size: int | None = None) -> Mod
         [
             TensorSpec(np.dtype(np.float32), (-1, num_classes), name="logits"),
             TensorSpec(np.dtype(np.float32), (-1, -1), name="embeddings"),
+        ]
+    )
+    return ModelSignature(inputs=input_schema, outputs=output_schema)
+
+
+def build_pyfunc_signature() -> ModelSignature:
+    """Construct explicit MLflow ModelSignature for the end-to-end `TaxonVisionPyFuncModel` bundle.
+
+    Summary:
+        Defines explicit column schemas mapping base64-encoded image DataFrame rows (`image_base64`) to the structured 8-column conformal and OOD diagnostic output DataFrame returned by `TaxonVisionPyFuncModel.predict`.
+
+    Why:
+        Omitting an explicit `signature` during `mlflow.pyfunc.log_model` triggers MLflow 3 type-hint inspection on `model_input: Any`, emitting signature-inference warnings and leaving `/invocations` payload validation unenforced. Pinning the exact 8-column output schema locks contract parity between `mlflow_model.py`, `smoke_test_mlflow.sh`, and FastAPI diagnostics.
+
+    How:
+        Constructs a single-column string `Schema` (`image_base64`) paired with an 8-column `Schema` covering `top1_taxon`, `top1_common_name`, `top1_confidence`, `conformal_set` (`Array(DataType.string)`), `set_size` (`DataType.long`), `ood_energy`, `is_ood`, and `requires_review`.
+
+    Returns:
+        Configured `ModelSignature` for `TaxonVisionPyFuncModel`.
+    """
+    input_schema = Schema([ColSpec(DataType.string, "image_base64")])
+    output_schema = Schema(
+        [
+            ColSpec(DataType.string, "top1_taxon"),
+            ColSpec(DataType.string, "top1_common_name"),
+            ColSpec(DataType.double, "top1_confidence"),
+            ColSpec(Array(DataType.string), "conformal_set"),
+            ColSpec(DataType.long, "set_size"),
+            ColSpec(DataType.double, "ood_energy"),
+            ColSpec(DataType.boolean, "is_ood"),
+            ColSpec(DataType.boolean, "requires_review"),
         ]
     )
     return ModelSignature(inputs=input_schema, outputs=output_schema)

@@ -373,7 +373,9 @@ def test_log_model_with_explicit_schema(monkeypatch: pytest.MonkeyPatch) -> None
     assert output_spec.shape == (-1, 8)
     assert output_spec.type == np.dtype(np.float32)
 
-    # Validate input example
+    # Validate input example & portable pickle serialization format
+    assert kwargs.get("name") == "model"
+    assert kwargs.get("serialization_format") == "pickle"
     example = kwargs.get("input_example")
     assert example is not None
     assert isinstance(example, np.ndarray)
@@ -400,6 +402,8 @@ def test_log_onnx_model_signature(monkeypatch: pytest.MonkeyPatch) -> None:
 
     mock_log_onnx.assert_called_once()
     kwargs = mock_log_onnx.call_args.kwargs
+    assert kwargs.get("name") == "model"
+    assert "artifact_path" not in kwargs
     sig = kwargs.get("signature")
     assert sig is not None
     assert isinstance(sig, ModelSignature)
