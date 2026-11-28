@@ -259,3 +259,40 @@ def test_onnx_inference_engine_embedding_projections(tmp_path: Path) -> None:
     probs = engine.predict_from_embeddings(dummy_embs)
     assert probs.shape == (4, 10)
     assert np.allclose(probs.sum(axis=-1), 1.0, atol=1e-5)
+
+
+def test_resolve_execution_providers_and_strict_cpu_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit EP resolution and default CPUExecutionProvider enforcement in ONNXInferenceEngine."""
+    import onnxruntime as ort
+
+    from taxon_vision.inference.onnx_engine import resolve_execution_providers
+
+    assert resolve_execution_providers("cpu") == ["CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    assert resolve_execution_providers("cuda") == ["CPUExecutionProvider"]
+    assert resolve_execution_providers("auto") == ["CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert resolve_execution_providers("cuda") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert resolve_execution_providers("auto") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    int8_file = tmp_path / "model_int8.onnx"
+    ret = export_onnx_cli(
+        [
+            "--quantize-int8",
+            "--quantize-mode",
+            "dynamic",
+            "--quantized-output",
+            str(int8_file),
+            "--extractor",
+            "mobilenetv4_conv_small",
+            "--allow-untrained",
+        ]
+    )
+    assert ret == 0
+    engine = ONNXInferenceEngine(int8_file, execution_provider="cpu")
+    assert engine.active_providers == ["CPUExecutionProvider"]

@@ -30,6 +30,7 @@ from taxon_vision.pipelines._logging import configure_pipeline_logging
 from taxon_vision.registry.run_context import resume_parent_mlflow_run
 from taxon_vision.uncertainty.conformal import SplitConformalPredictor
 from taxon_vision.uncertainty.ood_detector import EnergyOODDetector
+from taxon_vision.uncertainty.temperature import apply_temperature_softmax, fit_temperature_scaling
 
 logger = logging.getLogger(__name__)
 
@@ -43,13 +44,15 @@ class EmbeddingsAndLabels(NamedTuple):
 
 @dataclass(frozen=True)
 class _CalibrationSummary:
-    """Calibrated conformal and OOD thresholds with empirical sample statistics."""
+    """Calibrated conformal, temperature, and OOD thresholds with empirical sample statistics."""
 
     alpha: float
     q_hat: float
     tau_ood: float | None
     sample_size: int
     empirical_coverage: float
+    temperature: float = 1.0
+    ood_temperature: float = 1.0
 
 
 def load_embeddings_and_labels(path: Path) -> EmbeddingsAndLabels:
@@ -94,6 +97,8 @@ def _save_calibration_artifacts(
             "q_hat": round(summary.q_hat, 4),
             "tau_ood": round(summary.tau_ood, 4) if summary.tau_ood is not None else None,
             "ood_energy_threshold": round(summary.tau_ood, 4) if summary.tau_ood is not None else None,
+            "temperature": round(summary.temperature, 4),
+            "ood_temperature": round(summary.ood_temperature, 4),
             "max_set_size_for_auto_accept": 3,
             "empty_set_action": "route_to_human_triage",
             "min_confidence_threshold": 0.60,
@@ -113,6 +118,8 @@ def _save_calibration_artifacts(
             "q_hat": round(summary.q_hat, 4),
             "tau_ood": round(summary.tau_ood, 4) if summary.tau_ood is not None else None,
             "ood_energy_threshold": round(summary.tau_ood, 4) if summary.tau_ood is not None else None,
+            "temperature": round(summary.temperature, 4),
+            "ood_temperature": round(summary.ood_temperature, 4),
             "num_calibration_samples": summary.sample_size,
         }
         with metrics_path.open("w", encoding="utf-8") as f:
@@ -134,6 +141,12 @@ def _build_arg_parser(default_alpha: float) -> argparse.ArgumentParser:
         type=Path,
         default=Path("data/embeddings/cal_embeddings.pt"),
         help="Path to calibration embeddings partition (.pt).",
+    )
+    parser.add_argument(
+        "--val-embeddings",
+        type=Path,
+        default=None,
+        help="Optional validation embeddings partition (.pt) for post-hoc softmax temperature fitting (defaults to sibling val_embeddings.pt).",
     )
     parser.add_argument(
         "--out",
@@ -198,6 +211,7 @@ def _log_calibration_to_mlflow(
             "conformal.q_hat": summary.q_hat,
             "conformal.empirical_calibration_coverage": summary.empirical_coverage,
             "conformal.tau_ood": summary.tau_ood if summary.tau_ood is not None else 0.0,
+            "conformal.temperature": summary.temperature,
             "conformal.num_calibration_samples": summary.sample_size,
         }
         with contextlib.suppress(Exception):
@@ -210,8 +224,51 @@ def _log_calibration_to_mlflow(
             mlflow.log_artifact(str(out_path), artifact_path="calibration")
 
 
+def _resolve_validation_temperature(
+    engine: ONNXInferenceEngine,
+    val_path: Path,
+    default_temp: float,
+) -> float:
+    """Fit post-hoc softmax temperature $T^*$ strictly on validation ONNX logits when available.
+
+    Summary:
+        Loads `val_embeddings.pt` when present, projects embeddings through the target ONNX classification head, and optimises scalar softmax temperature $T^*$ via NLL minimisation.
+
+    Why:
+        Fitting $T^*$ strictly on the disjoint validation partition eliminates calibration leakage (Rule 01) whilst ensuring Stage 6 conformal quantiles and Stage 7 ECE are computed on properly calibrated probabilities.
+
+    How:
+        Guards on `val_path.exists()`, extracts logits via `engine.project_embeddings`, delegates bounded optimisation to `fit_temperature_scaling`, and falls back to `default_temp` when absent.
+
+    Args:
+        engine: Initialised `ONNXInferenceEngine` bound to the deployed ONNX artefact.
+        val_path: Filesystem path to `val_embeddings.pt`.
+        default_temp: Fallback temperature scalar when validation embeddings are omitted.
+
+    Returns:
+        Fitted or fallback positive scalar temperature.
+    """
+    if not val_path.exists():
+        logger.info("Validation embeddings absent at %s; using configured temperature=%.4f.", val_path, default_temp)
+        return float(default_temp)
+    val_embeddings, val_labels = load_embeddings_and_labels(val_path)
+    val_logits = engine.project_embeddings(val_embeddings)
+    fitted_temp = fit_temperature_scaling(val_logits, val_labels)
+    logger.info("Fitted post-hoc softmax temperature T*=%.4f on %d validation samples.", fitted_temp, len(val_labels))
+    return fitted_temp
+
+
 def calibrate_cli(argv: list[str] | None = None) -> int:
-    """Execute Split Conformal Prediction and OOD energy calibration pipeline.
+    r"""Execute Split Conformal Prediction and OOD energy calibration pipeline.
+
+    Summary:
+        Fits validation temperature $T^*$ (when validation embeddings exist), calibrates decoupled raw-logit Helmholtz OOD thresholds, and computes finite-sample split conformal quantiles $\\hat{q}$ on `cal_embeddings.pt`.
+
+    Why:
+        Isolates temperature fitting (`val`), conformal/OOD calibration (`cal`), and unbiased holdout evaluation (`test`) across the Epistemic Diamond DAG without cross-split leakage or OOD energy double-scaling.
+
+    How:
+        Resolves $T^*$ via `_resolve_validation_temperature`, computes calibrated probabilities via `apply_temperature_softmax`, calibrates OOD energy strictly on unscaled logits with `settings.model.ood_temperature`, filters in-distribution samples, computes $\\hat{q}$, and persists YAML/JSON/MLflow artefacts.
 
     Args:
         argv: Optional command-line arguments.
@@ -225,6 +282,8 @@ def calibrate_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     emb_path = args.embeddings
+    temperature = float(settings.model.temperature)
+    ood_temp = float(settings.model.ood_temperature)
 
     if not emb_path.exists():
         if not args.allow_synthetic and not settings.model.allow_untrained_fallback:
@@ -240,15 +299,15 @@ def calibrate_cli(argv: list[str] | None = None) -> int:
         embeddings, labels = load_embeddings_and_labels(emb_path)
         sample_size = len(labels)
         engine = ONNXInferenceEngine(args.onnx_model)
+        val_path = args.val_embeddings if args.val_embeddings is not None else emb_path.with_name("val_embeddings.pt")
+        temperature = _resolve_validation_temperature(engine, val_path, temperature)
         logits = engine.project_embeddings(embeddings)
-        probs = engine.predict_from_embeddings(embeddings)
+        probs = apply_temperature_softmax(logits, temperature)
         scores = 1.0 - probs[np.arange(sample_size), labels]
 
     percentile = args.ood_tpr * 100.0 if args.ood_tpr <= 1.0 else args.ood_tpr
-    tau_ood = EnergyOODDetector.calibrate_threshold_from_logits(
-        logits, percentile=percentile, temperature=settings.model.temperature
-    )
-    ood_detector = EnergyOODDetector(energy_threshold=tau_ood, temperature=settings.model.temperature)
+    tau_ood = EnergyOODDetector.calibrate_threshold_from_logits(logits, percentile=percentile, temperature=ood_temp)
+    ood_detector = EnergyOODDetector(energy_threshold=tau_ood, temperature=ood_temp)
 
     # Filter out-of-distribution calibration samples to guarantee statistical exchangeability
     in_dist_mask = np.array([not ood_detector.is_ood(logit) for logit in logits])
@@ -266,12 +325,14 @@ def calibrate_cli(argv: list[str] | None = None) -> int:
 
     logger.info(
         "Calibrated Split Conformal Quantile for alpha=%.4f (nominal coverage %.0f%%): q_hat=%.4f, "
-        "empirical_coverage=%.2f%%, tau_ood (%.1fth pctl)=%.4f, in_dist_samples=%d/%d",
+        "temperature=%.4f, empirical_coverage=%.2f%%, tau_ood (%.1fth pctl, T_ood=%.2f)=%.4f, in_dist_samples=%d/%d",
         args.alpha,
         (1 - args.alpha) * 100.0,
         q_hat,
+        temperature,
         empirical_coverage * 100.0,
         percentile,
+        ood_temp,
         tau_ood,
         cal_sample_size,
         sample_size,
@@ -283,6 +344,8 @@ def calibrate_cli(argv: list[str] | None = None) -> int:
         tau_ood=tau_ood,
         sample_size=cal_sample_size,
         empirical_coverage=empirical_coverage,
+        temperature=temperature,
+        ood_temperature=ood_temp,
     )
 
     _save_calibration_artifacts(

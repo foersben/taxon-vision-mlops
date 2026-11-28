@@ -24,6 +24,7 @@ from taxon_vision.models.head import TaxonClassifier, load_head_checkpoint
 from taxon_vision.service.schemas import ConformalRoutingTier
 from taxon_vision.uncertainty.conformal import ConformalPredictionEngine
 from taxon_vision.uncertainty.ood_detector import EnergyOODDetector
+from taxon_vision.uncertainty.temperature import apply_temperature_softmax
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +285,42 @@ def _load_calibrated_ood_threshold() -> float | None:
 
 
 @lru_cache(maxsize=1)
+def _load_calibrated_temperature() -> float:
+    """Read the calibrated softmax temperature $T^*$ from `config/conformal_config.yaml` with fallback.
+
+    Summary:
+        Loads `calibration.temperature` fitted on validation logits during Stage 6 (`calibrate.py`), defaulting cleanly to `settings.model.temperature` when uncalibrated.
+
+    Why:
+        Sharing the Stage 6 temperature scalar with FastAPI serving prevents calibration drift between offline holdout ECE evaluation and online HTTP probability predictions.
+
+    How:
+        Resolves `TAXON_CONFORMAL_CONFIG_PATH` or `config/conformal_config.yaml`, parses YAML safely, validates a positive finite `temperature`, and falls back to `get_settings().model.temperature` otherwise.
+
+    Returns:
+        Positive float softmax temperature scalar.
+    """
+    settings = get_settings()
+    env_conformal = os.getenv("TAXON_CONFORMAL_CONFIG_PATH", "").strip()
+    calib_path = _resolve_artifact(env_conformal) if env_conformal else None
+    if calib_path is None or not calib_path.is_file():
+        calib_path = _resolve_artifact("config/conformal_config.yaml")
+    if calib_path is None or not calib_path.is_file():
+        return float(settings.model.temperature)
+    try:
+        with open(calib_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        if isinstance(data, dict):
+            calib = data.get("calibration", {})
+            val = calib.get("temperature") if isinstance(calib, dict) else None
+            if val is not None and float(val) > 0.0:
+                return float(val)
+    except Exception as exc:
+        logger.warning("Could not read calibrated temperature from %s: %s", calib_path, exc)
+    return float(settings.model.temperature)
+
+
+@lru_cache(maxsize=1)
 def get_ood_detector() -> EnergyOODDetector:
     """Instantiate and cache the energy-based out-of-distribution detector.
 
@@ -291,7 +328,7 @@ def get_ood_detector() -> EnergyOODDetector:
         Detects uninformative, non-biological, or out-of-catalog observations using
         Helmholtz free energy scoring. Caching a singleton detector avoids re-reading
         configuration parameters on each request. Uses dynamically calibrated OOD threshold
-        from config/conformal_config.yaml when available.
+        from config/conformal_config.yaml when available, decoupled on `ood_temperature`.
 
     Returns:
         The cached EnergyOODDetector singleton.
@@ -301,7 +338,7 @@ def get_ood_detector() -> EnergyOODDetector:
     resolved_threshold = calibrated_threshold if calibrated_threshold is not None else settings.ood.energy_threshold
     return EnergyOODDetector(
         energy_threshold=resolved_threshold,
-        temperature=settings.model.temperature,
+        temperature=settings.model.ood_temperature,
         entropy_threshold=settings.ood.entropy_threshold,
     )
 
@@ -336,6 +373,7 @@ def reset_model_caches() -> None:
     get_onnx_engine.cache_clear()
     get_conformal_engine.cache_clear()
     _load_calibrated_ood_threshold.cache_clear()
+    _load_calibrated_temperature.cache_clear()
     get_ood_detector.cache_clear()
     get_image_transform.cache_clear()
 
@@ -497,10 +535,8 @@ def run_prediction(image_bytes: bytes) -> dict[str, Any]:
     tensor = _get_image_tensor(image_bytes)
 
     logits_np, embedding_np = compute_model_outputs(tensor)
-    temp = get_settings().model.temperature
-    scaled_logits = logits_np / temp
-    shifted = np.exp(scaled_logits - np.max(scaled_logits))
-    probabilities = shifted / shifted.sum()
+    temp = _load_calibrated_temperature()
+    probabilities = apply_temperature_softmax(logits_np, temp)
 
     # Extract top prediction
     top1_idx = int(np.argmax(probabilities))

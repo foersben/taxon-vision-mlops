@@ -7,17 +7,58 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import numpy.typing as npt
 import onnxruntime as ort
 
+from taxon_vision.config.loader import get_settings
 from taxon_vision.inference.head_projector import (
     compute_onnx_logits,
     extract_onnx_head_weights,
 )
 
 logger = logging.getLogger(__name__)
+
+ExecutionProviderPolicy = Literal["cpu", "cuda", "auto"]
+"""Explicit ONNX Runtime execution provider selection policy."""
+
+
+def resolve_execution_providers(policy: ExecutionProviderPolicy = "cpu") -> list[str]:
+    """Resolve explicit ONNX Runtime execution providers from a configured policy.
+
+    Summary:
+        Maps `"cpu"`, `"cuda"`, or `"auto"` onto ordered ONNX Runtime provider lists without allowing GPU acceleration to silently override strict CPU serving SLA verification.
+
+    Why:
+        Production API containers run strictly on CPU (`Dockerfile -e ci`), whereas GPU development workstations possess CUDA EPs (`onnxruntime-gpu`). Explicit policy resolution keeps Stage 7 CPU latency benchmarks honest whilst enabling GPU benchmarking when explicitly requested.
+
+    How:
+        Queries `ort.get_available_providers()` only when CUDA or auto execution is requested; falls back cleanly to `["CPUExecutionProvider"]` with a warning if `"cuda"` is unavailable on the active host.
+
+    Args:
+        policy: Execution provider selection policy (`"cpu"`, `"cuda"`, or `"auto"`).
+
+    Returns:
+        Ordered list of ONNX Runtime execution provider names.
+
+    Raises:
+        ValueError: If `policy` is not one of `"cpu"`, `"cuda"`, or `"auto"`.
+    """
+    if policy == "cpu":
+        return ["CPUExecutionProvider"]
+    if policy not in ("cuda", "auto"):
+        raise ValueError(f"Unsupported execution provider policy: '{policy}'. Expected 'cpu', 'cuda', or 'auto'.")
+    available = ort.get_available_providers()
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if policy == "cuda":
+        logger.warning(
+            "CUDAExecutionProvider requested but unavailable (%s); falling back to CPUExecutionProvider.",
+            available,
+        )
+    return ["CPUExecutionProvider"]
 
 
 @dataclass(frozen=True)
@@ -54,20 +95,41 @@ class ONNXInferenceEngine:
         has_embeddings: Whether the exported graph emits a secondary embeddings tensor.
     """
 
-    def __init__(self, model_path: str | Path, intra_op_num_threads: int | None = None) -> None:
-        """Initialize the ONNX Runtime session with graph optimizations.
+    def __init__(
+        self,
+        model_path: str | Path,
+        intra_op_num_threads: int | None = None,
+        *,
+        execution_provider: ExecutionProviderPolicy = "cpu",
+    ) -> None:
+        """Initialize the ONNX Runtime session with explicit EP policy and configured intra-op threading.
+
+        Summary:
+            Constructs the persistent ONNX Runtime inference session and optional dedicated linear head session using configured CPU thread limits and explicit execution provider ordering.
+
+        Why:
+            Production serving pods enforce `onnx_intra_op_threads` to avoid Kubernetes cgroup CPU throttling, whilst Stage 7 benchmarking must default to `CPUExecutionProvider` to avoid masking CPU regressions behind Jenkins GPU hardware.
+
+        How:
+            Reads `settings.model.onnx_intra_op_threads` when `intra_op_num_threads` is omitted, resolves providers via `resolve_execution_providers(execution_provider)`, instantiates `ort.InferenceSession`, and records active providers on `self.active_providers`.
 
         Args:
             model_path: Filesystem path to the exported ONNX model artifact.
-            intra_op_num_threads: Optional ceiling for intra-operator worker threads to prevent cgroup contention.
+            intra_op_num_threads: Optional ceiling for intra-operator worker threads; defaults to `settings.model.onnx_intra_op_threads`.
+            execution_provider: Explicit ONNX execution provider policy (`"cpu"`, `"cuda"`, or `"auto"`).
         """
         self.model_path = str(model_path)
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        if intra_op_num_threads is not None and intra_op_num_threads > 0:
-            opts.intra_op_num_threads = intra_op_num_threads
+        resolved_threads = (
+            intra_op_num_threads if intra_op_num_threads is not None else get_settings().model.onnx_intra_op_threads
+        )
+        if resolved_threads > 0:
+            opts.intra_op_num_threads = resolved_threads
             opts.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(self.model_path, opts, providers=["CPUExecutionProvider"])
+        providers = resolve_execution_providers(execution_provider)
+        self.session = ort.InferenceSession(self.model_path, opts, providers=providers)
+        self.active_providers: list[str] = list(self.session.get_providers())
         self.input_name = self.session.get_inputs()[0].name
         output_names = [out.name for out in self.session.get_outputs()]
         self.has_embeddings = "embeddings" in output_names
@@ -76,9 +138,9 @@ class ONNXInferenceEngine:
         out_dim = self.session.get_outputs()[0].shape[-1]
         self.num_classes: int | None = out_dim if isinstance(out_dim, int) else None
         self._head_weights: tuple[np.ndarray, np.ndarray] | None = None
-        self._head_session: ort.InferenceSession | None = self._resolve_head_session(opts)
+        self._head_session: ort.InferenceSession | None = self._resolve_head_session(opts, providers)
 
-    def _resolve_head_session(self, opts: ort.SessionOptions) -> ort.InferenceSession | None:
+    def _resolve_head_session(self, opts: ort.SessionOptions, providers: list[str]) -> ort.InferenceSession | None:
         """Resolve optional dedicated ONNX linear classification head graph session.
 
         Why:
@@ -96,7 +158,7 @@ class ONNXInferenceEngine:
         for candidate in head_candidates:
             if candidate.is_file():
                 try:
-                    return ort.InferenceSession(str(candidate), opts, providers=["CPUExecutionProvider"])
+                    return ort.InferenceSession(str(candidate), opts, providers=providers)
                 except Exception as exc:
                     logger.debug("Could not initialize dedicated head session from %s: %s", candidate, exc)
         return None

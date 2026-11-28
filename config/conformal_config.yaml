@@ -2,9 +2,11 @@ calibration:
   method: split-conformal
   nominal_coverage: 0.95
   alpha: 0.05
-  q_hat: 0.7005
+  q_hat: 0.6466
   tau_ood: -2.3094
   ood_energy_threshold: -2.3094
+  temperature: 0.6064
+  ood_temperature: 1.0
   max_set_size_for_auto_accept: 3
   empty_set_action: route_to_human_triage
   min_confidence_threshold: 0.6

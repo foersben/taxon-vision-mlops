@@ -134,6 +134,7 @@ stages:
     cmd: >-
       pixi run -e dev python -m taxon_vision.pipelines.calibrate
       --onnx-model models/checkpoints/model_int8.onnx
+      --val-embeddings data/embeddings/val_embeddings.pt
       --embeddings data/embeddings/cal_embeddings.pt
       --out config/conformal_config.yaml
       --metrics-out reports/conformal_metrics.json
@@ -141,11 +142,13 @@ stages:
       --ood-tpr ${conformal.ood_tpr}
     deps:
       - data/embeddings/cal_embeddings.pt
+      - data/embeddings/val_embeddings.pt
       - models/checkpoints/model_int8.onnx
       - src/taxon_vision/inference/onnx_engine.py
       - src/taxon_vision/pipelines/calibrate.py
       - src/taxon_vision/uncertainty/conformal.py
       - src/taxon_vision/uncertainty/ood_detector.py
+      - src/taxon_vision/uncertainty/temperature.py
     params:
       - conformal.alpha
       - conformal.min_confidence

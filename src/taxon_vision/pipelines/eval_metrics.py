@@ -30,7 +30,12 @@ import yaml
 from sklearn.metrics import average_precision_score, f1_score
 
 from taxon_vision.config.loader import get_settings
-from taxon_vision.inference.onnx_engine import ONNXInferenceEngine
+from taxon_vision.inference.onnx_engine import (
+    ExecutionProviderPolicy,
+    ONNXInferenceEngine,
+    resolve_execution_providers,
+)
+from taxon_vision.uncertainty.temperature import apply_temperature_softmax
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,7 @@ class ConformalEvalParams(NamedTuple):
         nominal_coverage: Target empirical coverage probability (1 - alpha).
         tau_ood: OOD detection threshold, estimated during calibration.
         k_max: Maximum allowed set size for a single query.
+        temperature: Post-hoc scalar softmax temperature fitted on validation logits.
     """
 
     q_hat: float
@@ -51,6 +57,7 @@ class ConformalEvalParams(NamedTuple):
     nominal_coverage: float
     tau_ood: float | None = None
     k_max: int = 5
+    temperature: float = 1.0
 
 
 class EmbeddingsAndLabels(NamedTuple):
@@ -251,6 +258,7 @@ def load_conformal_params(conformal_config_path: Path) -> ConformalEvalParams:
         conf_data = loaded_json.get("calibration", loaded_json) if isinstance(loaded_json, dict) else {}
 
     conformal_defaults = get_settings().conformal
+    model_defaults = get_settings().model
     raw_q = conf_data.get("q_hat")
     q_hat = float(raw_q) if raw_q is not None else float(conformal_defaults.q_hat)
 
@@ -266,12 +274,15 @@ def load_conformal_params(conformal_config_path: Path) -> ConformalEvalParams:
     raw_k_max = conf_data.get("max_set_size_for_auto_accept", conformal_defaults.k_max)
     k_max = int(raw_k_max) if raw_k_max is not None else int(conformal_defaults.k_max)
 
+    temperature = float(conf_data.get("temperature") or model_defaults.temperature)
+
     return ConformalEvalParams(
         q_hat=q_hat,
         alpha=alpha,
         nominal_coverage=nominal_cov,
         tau_ood=tau_ood,
         k_max=k_max,
+        temperature=temperature,
     )
 
 
@@ -318,11 +329,10 @@ def evaluate_onnx_holdout(
         return None
 
     embeddings, labels = load_embeddings_and_labels(embeddings_path)
+    conf_params = load_conformal_params(conformal_config_path)
     engine = ONNXInferenceEngine(onnx_path)
     logits = engine.project_embeddings(embeddings)
-    probs = engine.predict_from_embeddings(embeddings)
-
-    conf_params = load_conformal_params(conformal_config_path)
+    probs = apply_temperature_softmax(logits, conf_params.temperature)
     n_samples = len(labels)
     preds = np.argmax(logits, axis=1)
     acc = float(np.mean(preds == labels))
@@ -388,8 +398,29 @@ def evaluate_onnx_holdout(
     )
 
 
-def profile_onnx_inference(onnx_path: Path) -> ONNXLatencyProfile:
-    """Profile ONNX Runtime inference latency and throughput on CPU."""
+def profile_onnx_inference(
+    onnx_path: Path,
+    *,
+    execution_provider: ExecutionProviderPolicy = "cpu",
+) -> ONNXLatencyProfile:
+    """Profile ONNX Runtime inference latency and throughput using production session options.
+
+    Summary:
+        Benchmarks steady-state single-image ONNX inference latency (`p50_ms`, `p95_ms`, `throughput_fps`) using explicit execution provider selection and `settings.model.onnx_intra_op_threads`.
+
+    Why:
+        Stage 7 SLO checks must measure performance under the exact execution provider and intra-op thread count deployed by `api-deployment.yaml` (`CPUExecutionProvider`, `onnx_intra_op_threads`), avoiding silent GPU SLA bypass whilst excluding cold-start JIT warmup.
+
+    How:
+        Configures `ort.SessionOptions()` (`ORT_ENABLE_ALL`, configured intra-op threads), resolves providers via `resolve_execution_providers(execution_provider)`, executes 5 warmup runs, and records 15 timed forward passes.
+
+    Args:
+        onnx_path: Filesystem path to exported `.onnx` model graph.
+        execution_provider: Explicit ONNX execution provider policy (`"cpu"`, `"cuda"`, or `"auto"`).
+
+    Returns:
+        `ONNXLatencyProfile` containing `p50_ms`, `p95_ms`, and `throughput_fps`.
+    """
     model_cfg = get_settings().model
     if not onnx_path.exists():
         if not model_cfg.allow_untrained_fallback:
@@ -398,7 +429,13 @@ def profile_onnx_inference(onnx_path: Path) -> ONNXLatencyProfile:
         return ONNXLatencyProfile(p50_ms=9.5, p95_ms=12.0, throughput_fps=105.0)
 
     try:
-        session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if model_cfg.onnx_intra_op_threads > 0:
+            opts.intra_op_num_threads = model_cfg.onnx_intra_op_threads
+            opts.inter_op_num_threads = 1
+        providers = resolve_execution_providers(execution_provider)
+        session = ort.InferenceSession(str(onnx_path), opts, providers=providers)
         input_name = session.get_inputs()[0].name
         dummy = np.random.randn(1, model_cfg.channels, model_cfg.image_size, model_cfg.image_size).astype(np.float32)
 

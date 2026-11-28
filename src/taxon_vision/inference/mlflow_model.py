@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
-import numpy.typing as npt
 import pandas as pd
 import torchvision.transforms as T
 import yaml
@@ -39,6 +38,7 @@ from taxon_vision.inference.onnx_engine import ONNXInferenceEngine
 from taxon_vision.service.inference import get_image_transform, load_taxa_catalog
 from taxon_vision.uncertainty.conformal import ConformalPredictionEngine
 from taxon_vision.uncertainty.ood_detector import EnergyOODDetector
+from taxon_vision.uncertainty.temperature import apply_temperature_softmax
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +124,40 @@ def _load_conformal_parameters(
     except Exception as exc:
         logger.warning("Failed to deserialise conformal configuration from %s: %s; using defaults", path, exc)
         return ConformalParameters(default_q, default_alpha, default_energy, default_min_conf, default_k_max)
+
+
+def _load_calibrated_temperature(config_path: Path | str | None) -> float:
+    """Deserialise fitted softmax temperature $T^*$ from `conformal_config.yaml` with fallback.
+
+    Summary:
+        Reads `calibration.temperature` emitted by Stage 6 (`calibrate.py`), returning `get_settings().model.temperature` whenever absent or invalid.
+
+    Why:
+        Preserves 5-field unpacking compatibility on `ConformalParameters` whilst ensuring `TaxonVisionPyFuncModel` uses the exact validation-fitted temperature $T^*$ paired with Stage 6 `q_hat`.
+
+    How:
+        Parses YAML or JSON calibration artefacts safely and validates a strictly positive float scalar.
+
+    Args:
+        config_path: Optional filesystem path to calibration YAML or JSON artefact.
+
+    Returns:
+        Positive float softmax temperature divisor.
+    """
+    default_temp = float(get_settings().model.temperature)
+    if config_path is None or not Path(config_path).is_file():
+        return default_temp
+    path = Path(config_path)
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw: dict[str, Any] = yaml.safe_load(handle) if path.suffix in {".yaml", ".yml"} else json.load(handle)
+        raw_calib = raw.get("calibration") or raw.get("conformal") or raw if isinstance(raw, dict) else {}
+        val = raw_calib.get("temperature") if isinstance(raw_calib, dict) else None
+        if val is not None and float(val) > 0.0:
+            return float(val)
+    except Exception as exc:
+        logger.warning("Failed to read temperature from %s: %s; using default %.4f", path, exc, default_temp)
+    return default_temp
 
 
 def load_catalog_entries(catalog_path: Path | str | None) -> list[dict[str, Any]]:
@@ -489,7 +523,7 @@ class TaxonVisionPyFuncModel(PythonModel):
             catalog_path: Optional path to authoritative taxa catalogue YAML or JSON.
         """
         settings = get_settings()
-        self.temperature = float(settings.model.temperature)
+        self.temperature = _load_calibrated_temperature(conformal_path)
 
         conformal_params = _load_conformal_parameters(conformal_path)
         self.taxa_catalog = load_catalog_entries(catalog_path)
@@ -503,7 +537,7 @@ class TaxonVisionPyFuncModel(PythonModel):
         )
         self.ood_detector = EnergyOODDetector(
             energy_threshold=conformal_params.tau_ood,
-            temperature=self.temperature,
+            temperature=settings.model.ood_temperature,
             entropy_threshold=settings.ood.entropy_threshold,
         )
 
@@ -579,13 +613,7 @@ class TaxonVisionPyFuncModel(PythonModel):
             outputs = self.engine.predict_outputs(batch.array)
             logits = outputs.logits
 
-        scaled_logits = logits / self.temperature
-        max_logits = np.max(scaled_logits, axis=-1, keepdims=True)
-        shifted = np.exp(scaled_logits - max_logits)
-        probabilities: npt.NDArray[np.float32] = np.asarray(
-            shifted / np.sum(shifted, axis=-1, keepdims=True),
-            dtype=np.float32,
-        )
+        probabilities = apply_temperature_softmax(logits, self.temperature)
 
         records: list[dict[str, Any]] = [
             _compute_sample_prediction(
