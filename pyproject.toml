@@ -56,7 +56,7 @@ dev = [
     "types-PyYAML>=6.0.12",
     "types-requests>=2.32.0",
     "nbstripout>=0.8.0",
-    "complexipy>=8.0.1,<9",
+    "complexipy>=8.0.1,<10",
 ]
 
 [tool.hatch.build.targets.wheel]
