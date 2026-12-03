@@ -143,7 +143,7 @@ The live API and server-rendered operator dashboard are publicly accessible at `
 
 * **Zero Public Inbound Ports:** The host firewall blocks all incoming WAN connections; edge traffic reaches the host exclusively via the authenticated Cloudflare Tunnel.
 * **Traefik v3.1 IngressRoute Overlays & Optional Canary Routing:** Deployed via [`deploy/k8s/overlays/production/ingress.yaml`](file:///home/benni/Documents/antigravity_workspace/taxon-vision-mlops/deploy/k8s/overlays/production/ingress.yaml) and [`deploy/k8s/overlays/staging/ingress.yaml`](file:///home/benni/Documents/antigravity_workspace/taxon-vision-mlops/deploy/k8s/overlays/staging/ingress.yaml), incoming requests are evaluated by custom resources in the `traefik.io/v1alpha1` API group without a shared wildcard catch-all:
-    * `IngressRoute` pairs (`*-ingress` on `web` and `*-ingress-tls` on `websecure`): Match hosts `taxon.benjamin-foerster.eu` (production) and `staging.taxon.benjamin-foerster.eu` (staging), routing directly to `taxon-vision-serving:8000`.
+    * `IngressRoute` pairs (`*-ingress` on `web` and `*-ingress-tls` on `websecure`): Match hosts `taxon.benjamin-foerster.eu` (production) and `taxon-staging.benjamin-foerster.eu` (staging), routing directly to `taxon-vision-serving:8000`.
     * `TraefikService` (`taxon-vision-ab-service`, on-demand via [`deploy/k8s/optional/canary-ab-service.yaml`](file:///home/benni/Documents/antigravity_workspace/taxon-vision-mlops/deploy/k8s/optional/canary-ab-service.yaml)): Weighted Canary / A/B routing when enabled:
         * Production baseline (`taxon-vision-serving:8000`): Weight $80$ ($80\%$ of inbound requests).
         * Challenger model (`taxon-vision-serving-challenger:8000`): Weight $20$ ($20\%$ of inbound requests).

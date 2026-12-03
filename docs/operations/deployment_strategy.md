@@ -100,7 +100,7 @@ flowchart TD
         DEV_GIT["Git branch: develop"]
         GH_DEV["GitHub Actions CI<br/>* Full CPU test gate<br/>* Builds & pushes :develop image"]
         JNK_DEV["Jenkins Staging Pipeline<br/>* Runs on hive-mind<br/>* Applies deploy/k8s/overlays/staging"]
-        STAGE_POD["K3s Namespace: taxon-vision-staging<br/>* Image: :develop (1 Replica, CPU-only)<br/>* URL: staging.taxon.benjamin-foerster.eu<br/>* Scale-to-Zero via Sablier"]
+        STAGE_POD["K3s Namespace: taxon-vision-staging<br/>* Image: :develop (1 Replica, CPU-only)<br/>* URL: taxon-staging.benjamin-foerster.eu<br/>* Scale-to-Zero via Sablier"]
         VERIFY_DEV["verify_deployment.sh taxon-vision-staging"]
     end
 
@@ -150,7 +150,7 @@ deploy/k8s/
 ├── overlays/
 │   ├── staging/                       # Applied when BRANCH_NAME == 'develop'
 │   │   ├── kustomization.yaml         # namespace: taxon-vision-staging, image tag: :develop
-│   │   ├── ingress.yaml               # Host: staging.taxon.benjamin-foerster.eu
+│   │   ├── ingress.yaml               # Host: taxon-staging.benjamin-foerster.eu
 │   │   └── patch-replicas.yaml        # replicas: 1, Sablier middleware enabled, telemetry_staging DB
 │   └── production/                    # Applied when BRANCH_NAME == 'main'
 │       ├── kustomization.yaml         # namespace: taxon-vision, image tag: :latest

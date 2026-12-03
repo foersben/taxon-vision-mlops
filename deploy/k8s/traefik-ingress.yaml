@@ -13,7 +13,7 @@ spec:
     # --------------------------------------------------------------------------
     # Dashboard Routes (Optuna, Grafana, Evidently)
     # --------------------------------------------------------------------------
-    - match: PathPrefix(`/optuna`) || Host(`optuna.taxon.benjamin-foerster.eu`)
+    - match: PathPrefix(`/optuna`) || Host(`taxon-optuna.benjamin-foerster.eu`)
       kind: Rule
       priority: 100
       middlewares:
@@ -21,13 +21,13 @@ spec:
       services:
         - name: optuna-dashboard
           port: 8080
-    - match: PathPrefix(`/grafana`) || Host(`grafana.taxon.benjamin-foerster.eu`)
+    - match: PathPrefix(`/grafana`) || Host(`taxon-grafana.benjamin-foerster.eu`)
       kind: Rule
       priority: 100
       services:
         - name: grafana
           port: 3000
-    - match: PathPrefix(`/evidently`) || Host(`evidently.taxon.benjamin-foerster.eu`)
+    - match: PathPrefix(`/evidently`) || Host(`taxon-evidently.benjamin-foerster.eu`)
       kind: Rule
       priority: 100
       middlewares:
@@ -38,7 +38,7 @@ spec:
     # --------------------------------------------------------------------------
     # Apache Airflow 3 Orchestration Console (Host-based Routing)
     # --------------------------------------------------------------------------
-    - match: Host(`airflow.taxon.benjamin-foerster.eu`)
+    - match: Host(`taxon-airflow.benjamin-foerster.eu`)
       kind: Rule
       priority: 100
       services:
